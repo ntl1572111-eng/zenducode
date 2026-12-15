@@ -42,6 +42,10 @@ jobs:
       - name: Build Rune web bundle
         working-directory: packages/desktop
         env:
+          # ZenduCode bundles run on the local machine, not served over a metered CDN; skip the
+          # upstream public-site size gate and keep the low-memory build profile.
+          WASM_BUDGET_RAW_MB: "0"
+          WASM_BUDGET_BR_MB: "0"
           CARGO_BUILD_JOBS: "4"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           CARGO_PROFILE_RELEASE_LTO: "false"
