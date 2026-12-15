@@ -1,7 +1,7 @@
 # ZenduCode
 
-Self-hosted coding agent for Linux x86_64. One binary, one wrapper, one config file — with an exit
-route you can rotate when the free tier runs dry.
+Self-hosted coding agent for Linux x86_64 and aarch64. One binary, one wrapper, one config file —
+with an exit route you can rotate when the free tier runs dry.
 
 ![ZenduCode TUI](docs/screenshot.png)
 
@@ -34,7 +34,7 @@ release feed is not used.
 
 ## Requirements
 
-- Linux **x86_64** (the installer refuses anything else)
+- Linux **x86_64** or **aarch64** (the installer picks the matching engine)
 - Node.js 18+ (installed automatically if missing)
 - root for install, not for use
 - Cloudflare WARP reachable on first run — the installer registers it
@@ -142,8 +142,9 @@ sudo rm -f /usr/local/bin/zenducode
 
 ## Notes
 
-- Builds are `--skip-web-ui`: the TUI and the API are complete, the bundled web SPA is not included.
-  `zenducode pair` still issues links; a browser hitting `/` gets 404.
+- Engines embed the full web UI (Rune wasm bundle) alongside the TUI and the API: `zenducode web`
+  and `zenducode pair` serve a complete browser app.
 - `zenducode reset` writes to `/var/lib/zenducode` — keep that on persistent storage.
-- Source is this repository. Engine builds are produced from `packages/cli` with
-  `bun run build --skip-web-ui`.
+- Source is this repository. Engine builds are produced from `packages/cli` with `bun run build`
+  (targets `linux-x64` and `linux-arm64`). The web bundle is built first from `packages/desktop`
+  with `pwsh -NoProfile -File scripts/web.ps1 -NoServe` and placed at `packages/desktop/target/web`.

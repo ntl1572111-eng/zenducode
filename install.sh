@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ZenduCode installer — x86_64 Linux only.
+# ZenduCode installer — x86_64 and aarch64 Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
 #
@@ -18,7 +18,6 @@ set -euo pipefail
 
 REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
 TAG="${ZENDUCODE_TAG:-v1.0}"
-ASSET="zenducode-linux-x64"
 INSTALL_DIR="${ZENDUCODE_DIR:-/opt/zenducode/bin}"
 LIB_DIR="${ZENDUCODE_LIB_DIR:-/usr/local/lib/zenducode}"
 WRAPPER="${ZENDUCODE_WRAPPER:-/usr/local/bin/zenducode}"
@@ -54,8 +53,9 @@ if [ "$(id -u)" -ne 0 ] && [ -z "${ZENDUCODE_NO_ROOT:-}" ]; then
 fi
 [ "$(uname -s)" = "Linux" ] || die "Linux only"
 case "$(uname -m)" in
-  x86_64|amd64) ;;
-  *) die "this installer is x86_64 only (found $(uname -m))" ;;
+  x86_64|amd64) ASSET="zenducode-linux-x64" ;;
+  aarch64|arm64) ASSET="zenducode-linux-arm64" ;;
+  *) die "unsupported architecture: $(uname -m)" ;;
 esac
 
 TMP="$(mktemp -d)"

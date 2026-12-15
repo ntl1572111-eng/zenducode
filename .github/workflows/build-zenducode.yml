@@ -12,11 +12,52 @@ permissions:
   contents: read
 
 env:
-  OPENCODE_CHANNEL: latest
-  OPENCODE_VERSION: "1.0"
+  # Matches the engine the installer serves: the version is part of the client identity the
+  # model endpoint checks, so it has to track the upstream release the source is cut from.
+  OPENCODE_CHANNEL: zenducode
+  OPENCODE_VERSION: "2.5.1"
 
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen 0.2.129
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/wb"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/wasm-bindgen-0.2.129-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/wb" --strip-components=1
+          echo "$RUNNER_TEMP/wb" >> "$GITHUB_PATH"
+
+      - name: Build Rune web bundle
+        working-directory: packages/desktop
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "debuginfo"
+          CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
+        run: pwsh -NoProfile -File scripts/web.ps1 -NoServe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: packages/desktop/target/web
+          retention-days: 7
+
   build:
+    needs: web
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -28,6 +69,10 @@ jobs:
             artifact: zenducode-linux-arm64
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -43,6 +88,12 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/download-artifact@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          name: web-bundle
+          path: packages/desktop/target/web
+
       - name: Install
         if: steps.gate.outputs.run == 'true'
         run: bun install --frozen-lockfile
@@ -52,7 +103,15 @@ jobs:
         working-directory: packages/cli
         env:
           OPENCODE_TARGET: ${{ matrix.target }}
-        run: bun run build --skip-web-ui
+        run: bun run build
+
+      - name: Verify embedded web UI
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -eu
+          bin="packages/cli/dist/cli-${{ matrix.target }}/bin/zenducode"
+          test -x "$bin"
+          test -s packages/cli/.cache/bun-app-archive.bin
 
       - name: Package
         if: steps.gate.outputs.run == 'true'
