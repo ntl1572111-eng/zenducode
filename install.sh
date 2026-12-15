@@ -96,7 +96,7 @@ api() {
 fetch_release_asset() {
   local id
   id="$(api "https://api.github.com/repos/$REPO/releases/tags/$TAG" \
-    | tr ',' '\n' | grep -A2 "\"name\": *\"$ASSET\"" | grep -m1 '"id"' | tr -dc '0-9')"
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s).assets.find(x=>x.name===process.argv[1]);if(a)process.stdout.write(String(a.id))}catch{}})' "$ASSET")"
   [ -n "$id" ] || die "asset $ASSET not found in release $TAG of $REPO"
   say "downloading $ASSET (release $TAG)"
   if [ -n "$TOKEN" ]; then
