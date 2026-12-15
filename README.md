@@ -1,116 +1,143 @@
-<p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset=".github/assets/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset=".github/assets/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src=".github/assets/logo-ornate-light.svg" alt="OpenCode logo">
-    </picture>
-  </a>
-</p>
-<p align="center">The open source AI coding agent.</p>
-<p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/@opencode/cli"><img alt="npm" src="https://img.shields.io/npm/v/@opencode/cli?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/release.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/release.yml?style=flat-square&branch=dev" /></a>
-</p>
+# ZenduCode
 
-<p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh.md">简体中文</a> |
-  <a href="README.zht.md">繁體中文</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.de.md">Deutsch</a> |
-  <a href="README.es.md">Español</a> |
-  <a href="README.fr.md">Français</a> |
-  <a href="README.it.md">Italiano</a> |
-  <a href="README.da.md">Dansk</a> |
-  <a href="README.ja.md">日本語</a> |
-  <a href="README.pl.md">Polski</a> |
-  <a href="README.ru.md">Русский</a> |
-  <a href="README.bs.md">Bosanski</a> |
-  <a href="README.ar.md">العربية</a> |
-  <a href="README.no.md">Norsk</a> |
-  <a href="README.br.md">Português (Brasil)</a> |
-  <a href="README.th.md">ไทย</a> |
-  <a href="README.tr.md">Türkçe</a> |
-  <a href="README.uk.md">Українська</a> |
-  <a href="README.bn.md">বাংলা</a> |
-  <a href="README.gr.md">Ελληνικά</a> |
-  <a href="README.vi.md">Tiếng Việt</a>
-</p>
+Self-hosted coding agent for Linux x86_64. One binary, one wrapper, one config file — with an exit
+route you can rotate when the free tier runs dry.
 
-[![OpenCode Terminal UI](services/site/public/v1/docs/assets/lander/screenshot.png)](https://opencode.ai)
-
----
-
-### Installation
+## Install
 
 ```bash
-# YOLO
-curl -fsSL https://opencode.ai/v2/install | bash
-
-# Package managers
-npm i -g @opencode/cli@latest      # or bun/pnpm/yarn
-brew install anomalyco/tap/opencode-v2 # macOS and Linux (recommended, always up to date)
-brew install opencode              # macOS and Linux (official brew formula, updated less)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-beta              # Arch Linux (Latest from AUR)
-mise use -g opencode               # Any OS
-nix run github:anomalyco/opencode  # Nix
+curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
 ```
 
-> [!TIP]
-> Remove versions older than 0.1.x before installing.
-
-### Desktop App (BETA)
-
-OpenCode is also available as a desktop application. Download it from [opencode.ai/download](https://opencode.ai/download).
-
-| Platform              | Download                           |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-win-x64.exe`     |
-| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+With the systemd units:
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
+curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash -s -- --with-service
 ```
 
-To build OpenCode (Rune) from source or try `dev` desktop builds, see [`packages/desktop`](./packages/desktop).
+The installer drops the engine in `/opt/zenducode/bin/zenducode`, the helper in
+`/usr/local/lib/zenducode/zenducode.mjs`, the wrapper in `/usr/local/bin/zenducode`, and a config in
+`/etc/zenducode/zenducode.env`. It also installs the Cloudflare WARP client and points the engine at
+its local proxy, which is what makes a reset actually change the exit address.
 
-#### Installation Directory
+Then:
 
-The install script installs OpenCode to `$HOME/.opencode/bin`.
+```bash
+zenducode
+```
 
-### Agents
+## Requirements
 
-OpenCode includes two built-in agents you can switch between with the `Tab` key.
+- Linux **x86_64** (the installer refuses anything else)
+- Node.js 18+ (installed automatically if missing)
+- root for install, not for use
+- Cloudflare WARP reachable on first run — the installer registers it
 
-- **build** - Default, full-access agent for development work
-- **plan** - Read-only agent for analysis and code exploration
-  - Denies file edits by default
-  - Asks permission before running bash commands
-  - Ideal for exploring unfamiliar codebases or planning changes
+## Commands
 
-Also included is a **general** subagent for complex searches and multistep tasks.
-This is used internally and can be invoked using `@general` in messages.
+| Command | What it does |
+| --- | --- |
+| `zenducode` | start the TUI |
+| `zenducode run "prompt"` | one-shot, model pinned |
+| `zenducode reset --force-rotate` | rotate the WARP exit now |
+| `zenducode reset --force-rotate --progress` | same, one line per step |
+| `zenducode status` | engine, route, tunnel, reset budget |
+| `zenducode doctor` | nine checks, `ok` or the reason |
+| `zenducode ip` | current exit address |
+| `zenducode pair` | pair link + QR for a browser or phone |
+| `zenducode service start` | background service (port 49374) |
+| `zenducode web` | web UI on `:4096` |
+| `zenducode watch --auto` | rotate automatically when the limit hits |
 
-Learn more about [agents](https://opencode.ai/docs/agents).
+Inside the TUI: `/reset` and `/zreset` open a live dialog that streams the rotation steps.
 
-### Documentation
+## Reset and rotation
 
-For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).
+The engine dials through `http://127.0.0.1:40000`, the WARP proxy. Rotating means: rotate the WARP
+keys, reconnect, wait for a different exit, then probe the free tier on the new address.
 
-### Contributing
+```bash
+zenducode reset --force-rotate            # rotate regardless of the quota check
+zenducode reset --force-rotate --cold     # also stop running engines first
+zenducode reset --force-rotate --detach   # background it, keep the session up
+```
 
-If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+On a spent exit the agent rotates and continues on its own — the only signal is a toast. Nothing
+interrupts the turn.
 
-### Building on OpenCode
+If rotation reports `route unchanged`, the engine is not on the proxy. Check:
 
-If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
+```bash
+zenducode env | grep -i proxy       # must show http://127.0.0.1:40000
+curl -x http://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep warp=on
+```
 
----
+## Config
 
-**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+`/etc/zenducode/zenducode.env`:
+
+```bash
+ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
+ZENDU_PROXY=http://127.0.0.1:40000
+ZENDU_WARP_PORT=40000
+ZENDU_MAX_PER_HOUR=30
+ZENDU_ATTEMPTS=3
+ZENDU_WAIT_MS=60000
+ZENDU_STATE_DIR=/var/lib/zenducode
+export OPENCODE_RESUME_COMMAND=zenducode
+```
+
+`OPENCODE_RESUME_COMMAND` is what the TUI prints after `Ctrl+C` (`Continue  zenducode -s ses_…`).
+
+## Services
+
+`--with-service` installs three units:
+
+| Unit | Role |
+| --- | --- |
+| `zenducode-web` | `serve` on `${ZENDU_HOST}:${ZENDU_PORT}` (default `0.0.0.0:4096`) |
+| `zenducode-watch` | auto-rotate on limit |
+| `zenducode-service` | background service for pair links |
+
+```bash
+systemctl status zenducode-web zenducode-watch zenducode-service
+journalctl -u zenducode-watch -f
+```
+
+The web server prints a fresh password on every restart — re-pair after restarting it.
+
+## Update
+
+Rerun the installer. It backs up the previous engine to
+`/opt/zenducode/bin/zenducode.bak.<timestamp>` and leaves `/etc/zenducode/zenducode.env` alone.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
+```
+
+## Uninstall
+
+```bash
+sudo systemctl disable --now zenducode-web zenducode-watch zenducode-service 2>/dev/null
+sudo rm -f /etc/systemd/system/zenducode-*.service
+sudo rm -rf /opt/zenducode /usr/local/lib/zenducode /etc/zenducode /var/lib/zenducode
+sudo rm -f /usr/local/bin/zenducode
+```
+
+## Layout
+
+```
+/opt/zenducode/bin/zenducode        engine
+/usr/local/lib/zenducode/zenducode.mjs   helper (reset, status, pair, watch)
+/usr/local/bin/zenducode            wrapper (route, model pin, logo)
+/etc/zenducode/zenducode.env        config
+/var/lib/zenducode                  reset state and lock
+```
+
+## Notes
+
+- Builds are `--skip-web-ui`: the TUI and the API are complete, the bundled web SPA is not included.
+  `zenducode pair` still issues links; a browser hitting `/` gets 404.
+- `zenducode reset` writes to `/var/lib/zenducode` — keep that on persistent storage.
+- Source is this repository. Engine builds are produced from `packages/cli` with
+  `bun run build --skip-web-ui`.
