@@ -28,6 +28,7 @@ jobs:
           bun-version: 1.4.4
 
       - name: Add wasm target
+        working-directory: packages/desktop
         run: rustup target add wasm32-unknown-unknown
 
       - name: Install wasm-bindgen 0.2.129
