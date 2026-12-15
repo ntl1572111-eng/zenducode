@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ZenduCode installer — x86_64 Linux only.
 #
-#   curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
 #
 # Installs the engine binary, the `zenducode` wrapper, the helper (zenducode.mjs),
 # the config file, and the Cloudflare WARP client the reset/rotate path needs.
