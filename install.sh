@@ -103,7 +103,7 @@ fetch_release_asset() {
     curl -fL --retry 3 -H "Authorization: Bearer $TOKEN" -H "Accept: application/octet-stream" \
       -o "$TMP/$ASSET" "https://api.github.com/repos/$REPO/releases/assets/$id"
   else
-    curl -fL --retry 3 -o "$TMP/$ASSET" \
+    curl -fL --retry 3 -H "Accept: application/octet-stream" -o "$TMP/$ASSET" \
       "https://api.github.com/repos/$REPO/releases/assets/$id"
   fi
 }
