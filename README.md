@@ -3,6 +3,8 @@
 Self-hosted coding agent for Linux x86_64. One binary, one wrapper, one config file — with an exit
 route you can rotate when the free tier runs dry.
 
+![ZenduCode TUI](docs/screenshot.png)
+
 ## Install
 
 ```bash
@@ -17,14 +19,18 @@ curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/insta
 
 The installer drops the engine in `/opt/zenducode/bin/zenducode`, the helper in
 `/usr/local/lib/zenducode/zenducode.mjs`, the wrapper in `/usr/local/bin/zenducode`, and a config in
-`/etc/zenducode/zenducode.env`. It also installs the Cloudflare WARP client and points the engine at
-its local proxy, which is what makes a reset actually change the exit address.
+`/etc/zenducode/zenducode.env`. It also installs the **Cloudflare WARP client** if missing
+(apt / dnf / AUR `cloudflare-warp-bin`), registers it, switches it to proxy mode on port `40000`,
+connects, and waits until the proxy answers with `warp=on`.
 
 Then:
 
 ```bash
 zenducode
 ```
+
+The engine never asks to update itself. Updates come from rerunning this installer — the upstream
+release feed is not used.
 
 ## Requirements
 

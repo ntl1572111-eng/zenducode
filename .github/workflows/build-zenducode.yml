@@ -7,8 +7,6 @@ on:
         description: "linux-x64, linux-arm64, or all"
         required: false
         default: all
-  push:
-    branches: [main]
 
 permissions:
   contents: read

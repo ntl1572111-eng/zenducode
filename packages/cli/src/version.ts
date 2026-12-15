@@ -31,3 +31,6 @@ export {
   highlights as OPENCODE_HIGHLIGHTS,
 }
 export const OPENCODE_LOCAL = channel === "local"
+// ZenduCode ships its own engine and updates through install.sh; the upstream release feed is
+// never used, so the update check returns nothing and no update prompt appears.
+export const OPENCODE_UPDATES_DISABLED = true

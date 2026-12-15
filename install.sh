@@ -20,9 +20,10 @@ REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
 TAG="${ZENDUCODE_TAG:-v1.0}"
 ASSET="zenducode-linux-x64"
 INSTALL_DIR="${ZENDUCODE_DIR:-/opt/zenducode/bin}"
-LIB_DIR="/usr/local/lib/zenducode"
-WRAPPER="/usr/local/bin/zenducode"
-ENV_DIR="/etc/zenducode"
+LIB_DIR="${ZENDUCODE_LIB_DIR:-/usr/local/lib/zenducode}"
+WRAPPER="${ZENDUCODE_WRAPPER:-/usr/local/bin/zenducode}"
+ENV_DIR="${ZENDUCODE_ENV_DIR:-/etc/zenducode}"
+STATE_DIR="${ZENDUCODE_STATE_DIR:-/var/lib/zenducode}"
 ENV_FILE="$ENV_DIR/zenducode.env"
 WARP_PORT="${ZENDU_WARP_PORT:-40000}"
 PROXY="http://127.0.0.1:$WARP_PORT"
@@ -48,7 +49,9 @@ say()  { printf '\033[1m▸\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || die "run as root (sudo bash install.sh)"
+if [ "$(id -u)" -ne 0 ] && [ -z "${ZENDUCODE_NO_ROOT:-}" ]; then
+  die "run as root (sudo bash install.sh)"
+fi
 [ "$(uname -s)" = "Linux" ] || die "Linux only"
 case "$(uname -m)" in
   x86_64|amd64) ;;
@@ -262,14 +265,14 @@ ZENDU_WAIT_MS=60000
 ZENDU_COOLDOWN_MS=600000
 ZENDU_LOCK_WAIT_MS=120000
 
-ZENDU_STATE_DIR=/var/lib/zenducode
+ZENDU_STATE_DIR=$STATE_DIR
 
 # Resume hint after Ctrl+C.
 export OPENCODE_RESUME_COMMAND=zenducode
 ENV_EOF
   chmod 0640 "$ENV_FILE"
 fi
-mkdir -p /var/lib/zenducode
+mkdir -p "$STATE_DIR"
 
 # ----------------------------------------------------------------------- warp
 
@@ -289,13 +292,14 @@ warp_pkg() {
       -o /etc/yum.repos.d/cloudflare-warp.repo
     dnf install -y -q cloudflare-warp
   elif command -v pacman >/dev/null 2>&1; then
-    if command -v yay >/dev/null 2>&1; then
-      sudo -u "${SUDO_USER:-root}" yay -S --noconfirm cloudflare-warp-bin
-    elif command -v paru >/dev/null 2>&1; then
-      sudo -u "${SUDO_USER:-root}" paru -S --noconfirm cloudflare-warp-bin
+    local helper=""
+    command -v yay >/dev/null 2>&1 && helper=yay
+    command -v paru >/dev/null 2>&1 && [ -z "$helper" ] && helper=paru
+    [ -n "$helper" ] || { warn "Arch: install an AUR helper (yay/paru) or 'cloudflare-warp-bin' manually, then rerun"; return 1; }
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+      sudo -u "$SUDO_USER" "$helper" -S --noconfirm --needed cloudflare-warp-bin
     else
-      warn "Arch: install an AUR helper or 'cloudflare-warp-bin' manually, then rerun"
-      return 1
+      "$helper" -S --noconfirm --needed cloudflare-warp-bin
     fi
   else
     warn "unknown package manager: install warp-cli manually, then rerun"
@@ -306,18 +310,27 @@ warp_pkg() {
 
 warp_setup() {
   say "configuring WARP proxy on port $WARP_PORT"
-  systemctl enable --now warp-svc >/dev/null 2>&1 || true
+  systemctl enable --now warp-svc >/dev/null 2>&1 || systemctl start warp-svc >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do
     warp-cli --accept-tos status >/dev/null 2>&1 && break
     sleep 1
   done
-  if ! warp-cli --accept-tos status 2>&1 | grep -qi "registration\|connected"; then
+  if ! warp-cli --accept-tos registration show >/dev/null 2>&1; then
+    say "registering WARP client"
     warp-cli --accept-tos registration new >/dev/null 2>&1 || \
       warn "WARP registration needs a network connection; run 'warp-cli registration new' later"
   fi
   warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
   warp-cli --accept-tos proxy port "$WARP_PORT" >/dev/null 2>&1 || true
   warp-cli --accept-tos connect >/dev/null 2>&1 || warn "could not connect WARP yet"
+  for _ in $(seq 1 25); do
+    if curl -s -m 8 -x "$PROXY" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
+      say "WARP proxy $PROXY is up"
+      return 0
+    fi
+    sleep 1
+  done
+  warn "WARP proxy $PROXY did not answer in time; check 'warp-cli status'"
 }
 
 if [ "$WANT_WARP" -eq 1 ]; then
