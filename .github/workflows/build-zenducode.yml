@@ -1,0 +1,76 @@
+name: build-zenducode
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "linux-x64, linux-arm64, or all"
+        required: false
+        default: all
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  OPENCODE_CHANNEL: latest
+  OPENCODE_VERSION: "1.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            artifact: zenducode-linux-x64
+          - target: linux-arm64
+            artifact: zenducode-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Skip non-matching target
+        id: gate
+        run: |
+          want="${{ github.event.inputs.target }}"
+          if [ -n "$want" ] && [ "$want" != "all" ] && [ "$want" != "${{ matrix.target }}" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install
+        if: steps.gate.outputs.run == 'true'
+        run: bun install --frozen-lockfile
+
+      - name: Build ${{ matrix.target }}
+        if: steps.gate.outputs.run == 'true'
+        working-directory: packages/cli
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
+        run: bun run build --skip-web-ui
+
+      - name: Package
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -eu
+          bin="packages/cli/dist/cli-${{ matrix.target }}/bin/zenducode"
+          test -x "$bin"
+          cp "$bin" "zenducode-${{ matrix.target }}"
+          sha256sum "zenducode-${{ matrix.target }}" > "zenducode-${{ matrix.target }}.sha256"
+          ls -l "zenducode-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            zenducode-${{ matrix.target }}
+            zenducode-${{ matrix.target }}.sha256
+          retention-days: 30
