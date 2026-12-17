@@ -31,6 +31,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Large asset downloads are far faster without the per-chunk progress bar.
+$ProgressPreference = "SilentlyContinue"
 $Repo = if ($env:ZENDUCODE_REPO) { $env:ZENDUCODE_REPO } else { "ntl1572111-eng/zenducode" }
 $Base = Join-Path $env:LOCALAPPDATA "zenducode"
 if (-not $Dir) { $Dir = Join-Path $Base "bin" }
@@ -55,7 +57,7 @@ function Headers([string]$accept) {
 }
 function Get-GitHubFile([string]$name) {
   if ($Token) {
-    return Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/contents/$name?ref=$Ref" -Headers (Headers "application/vnd.github.raw")
+    return Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/contents/${name}?ref=$Ref" -Headers (Headers "application/vnd.github.raw")
   }
   return Invoke-RestMethod -Uri "https://raw.githubusercontent.com/$Repo/$Ref/$name" -Headers (Headers "text/plain")
 }
@@ -105,8 +107,12 @@ if ($asset) {
   Invoke-WebRequest -Uri $url -Headers (Headers "application/octet-stream") -OutFile $assetPath
 }
 if (-not (Test-Path $assetPath) -or (Get-Item $assetPath).Length -lt 1000000) { Die "engine download is empty" }
-$bytes = [System.IO.File]::ReadAllBytes($assetPath)
-if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { Die "engine is not a Windows executable" }
+$fs = [System.IO.File]::OpenRead($assetPath)
+try {
+  $magic = New-Object byte[] 2
+  [void]$fs.Read($magic, 0, 2)
+} finally { $fs.Dispose() }
+if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) { Die "engine is not a Windows executable" }
 
 foreach ($helper in @("zenducode.mjs", "zenducode-api.mjs", "zenducode-win-wrapper.mjs")) {
   Say "downloading $helper"
