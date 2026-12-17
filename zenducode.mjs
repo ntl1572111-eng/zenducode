@@ -28,10 +28,12 @@
 import fs from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const IS_WIN = process.platform === "win32";
 const HOME = os.homedir();
@@ -66,9 +68,48 @@ function parseEnvFile(file) {
   return out;
 }
 
-const ENV_FILE = process.env.ZENDUCODE_ENV || "/etc/zenducode/zenducode.env";
+function isRegularFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function dirWritable(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const IS_ROOT = typeof process.getuid === "function" ? process.getuid() === 0 : false;
+
+// System config when it exists (or when running as root); otherwise per-user config so the whole
+// helper works without root on any machine.
+const DEFAULT_ENV_FILE = (() => {
+  if (process.env.ZENDUCODE_ENV) return process.env.ZENDUCODE_ENV;
+  const sys = "/etc/zenducode/zenducode.env";
+  if (IS_ROOT || isRegularFile(sys)) return sys;
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(HOME, ".config");
+  return path.join(xdg, "zenducode", "zenducode.env");
+})();
+const ENV_FILE = DEFAULT_ENV_FILE;
 const fileEnv = parseEnvFile(ENV_FILE);
 const pick = (key, fallback) => process.env[key] ?? fileEnv[key] ?? fallback;
+
+const DEFAULT_STATE_DIR = (() => {
+  if (IS_ROOT) return "/var/lib/zenducode";
+  const sys = "/var/lib/zenducode";
+  if (dirWritable(sys)) return sys;
+  const xdg = process.env.XDG_STATE_HOME || path.join(HOME, ".local/state");
+  return path.join(xdg, "zenducode");
+})();
+
+const WARP_PORT_DEFAULT = Number(pick("ZENDU_WARP_PORT", 40000));
 
 const CFG = {
   envFile: ENV_FILE,
@@ -76,8 +117,11 @@ const CFG = {
   host: pick("ZENDU_HOST", "0.0.0.0"),
   password: pick("ZENDU_PASSWORD", ""),
   model: pick("ZENDU_MODEL", "opencode/deepseek-v4.1-flash-free"),
-  proxy: pick("ZENDU_PROXY", "http://127.0.0.1:40000"),
-  warpPort: Number(pick("ZENDU_WARP_PORT", 40000)),
+  proxy: pick("ZENDU_PROXY", `http://127.0.0.1:${WARP_PORT_DEFAULT}`),
+  warpPort: WARP_PORT_DEFAULT,
+  controlPort: Number(pick("ZENDU_CONTROL_PORT", WARP_PORT_DEFAULT + 1)),
+  routeBackend: pick("ZENDU_ROUTE_BACKEND", "rootless"),
+  usqueVersion: pick("ZENDU_USQUE_VERSION", "5.0.0"),
   maxPerHour: Number(pick("ZENDU_MAX_PER_HOUR", 30)),
   attempts: Number(pick("ZENDU_ATTEMPTS", 3)),
   waitMs: Number(pick("ZENDU_WAIT_MS", 60_000)),
@@ -85,7 +129,7 @@ const CFG = {
   lockWaitMs: Number(pick("ZENDU_LOCK_WAIT_MS", 120_000)),
   probeTimeoutMs: Number(pick("ZENDU_PROBE_TIMEOUT_MS", 60_000)),
   engine: pick("ZENDU_ENGINE", "/opt/opencode/opencode"),
-  stateDir: pick("ZENDU_STATE_DIR", "/var/lib/zenducode"),
+  stateDir: pick("ZENDU_STATE_DIR", DEFAULT_STATE_DIR),
   logDir: pick("ZENDU_LOG_DIR", path.join(HOME, ".local/share/opencode/log")),
   dataDir: pick("ZENDU_DATA_DIR", path.join(HOME, ".local/share/opencode")),
   configDir: pick("ZENDU_CONFIG_DIR", path.join(HOME, ".config/opencode")),
@@ -95,6 +139,7 @@ const CFG = {
   watchUnit: pick("ZENDU_WATCH_UNIT", "zenducode-watch.service"),
   tunnelProbe: pick("ZENDU_TUNNEL_PROBE", "1") === "1",
 };
+CFG.usque = pick("ZENDU_USQUE_BIN", path.join(CFG.stateDir, "bin", IS_WIN ? "usque.exe" : "usque"));
 
 /* ------------------------------------------------------- prompt + settings */
 
@@ -795,6 +840,743 @@ async function waitIpChange(before, proxy, waitMs) {
   return null;
 }
 
+/* ------------------------------------------------- rootless route router */
+
+/**
+ * Rootless egress router. No root, no kernel modules, no systemd units, no system packages.
+ *
+ *   usque (a userspace MASQUE/WARP client) is downloaded into the user's state directory.
+ *   Two identities are kept: the active one on a private port and a pre-warmed standby.
+ *   A fixed local TCP dispatcher (ZENDU_WARP_PORT) forwards every client connection to the
+ *   active backend. Rotation activates the standby instantly for new connections, leaves
+ *   connections already in flight on the old backend until they finish, then reaps it and
+ *   starts warming the next standby. Requests in flight are never dropped.
+ *
+ * Control plane on 127.0.0.1:ZENDU_CONTROL_PORT (+1): GET /status, POST /rotate, POST /shutdown.
+ */
+
+const ROUTE_DIR = path.join(CFG.stateDir, "usque");
+const ROUTER_STATE = path.join(CFG.stateDir, "router.json");
+const ROUTER_LOG = path.join(CFG.stateDir, "router.log");
+
+function routerLog(msg) {
+  try {
+    ensureDir(CFG.stateDir);
+    if (fs.existsSync(ROUTER_LOG) && fs.statSync(ROUTER_LOG).size > 2_000_000) {
+      fs.renameSync(ROUTER_LOG, `${ROUTER_LOG}.1`);
+    }
+    fs.appendFileSync(ROUTER_LOG, `${new Date().toISOString()} ${msg}\n`);
+  } catch {}
+}
+
+function routerProxyPort() {
+  const saved = Number(readJson(ROUTER_STATE, null)?.proxyPort || 0);
+  return saved > 0 ? saved : CFG.warpPort;
+}
+
+function localProxyUrl() {
+  return `http://127.0.0.1:${routerProxyPort()}`;
+}
+
+function controlRequest(method, requestPath, timeoutMs = 5_000, body = null) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: CFG.controlPort,
+        path: requestPath,
+        method,
+        headers: payload ? { "content-type": "application/json", "content-length": payload.length } : {},
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let out = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => (out += d));
+        res.on("end", () => {
+          let parsed = out;
+          try {
+            parsed = JSON.parse(out);
+          } catch {}
+          if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsed);
+          else reject(new Error(parsed?.error || `router returned HTTP ${res.statusCode}`));
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("router control timeout")));
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function routerStatus() {
+  try {
+    const out = await controlRequest("GET", "/status", 2_000);
+    return out && typeof out === "object" ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function usqueAssetName() {
+  const p = process.platform;
+  const a = process.arch;
+  let osName = null;
+  if (p === "linux") osName = "linux";
+  else if (p === "win32") osName = "windows";
+  else if (p === "darwin") osName = "darwin";
+  let archName = null;
+  if (a === "x64") archName = "amd64";
+  else if (a === "arm64") archName = "arm64";
+  else if (a === "ia32" && osName !== "darwin") archName = "386";
+  else if (a === "arm" && p === "linux") archName = "armv7";
+  if (!osName || !archName) return null;
+  return `usque_${CFG.usqueVersion}_${osName}_${archName}.zip`;
+}
+
+function httpsDownload(url, dest) {
+  return new Promise((resolve, reject) => {
+    const go = (target, redirects) => {
+      const req = https.get(target, { headers: { "user-agent": "zenducode" } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          if (redirects <= 0) return reject(new Error("too many redirects"));
+          return go(new URL(res.headers.location, target).toString(), redirects - 1);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`download failed: HTTP ${res.statusCode}`));
+        }
+        ensureDir(path.dirname(dest));
+        const tmp = `${dest}.${process.pid}.part`;
+        const out = fs.createWriteStream(tmp, { mode: 0o755 });
+        res.pipe(out);
+        res.on("error", reject);
+        out.on("error", reject);
+        out.on("finish", () => {
+          out.close(() => {
+            try {
+              fs.renameSync(tmp, dest);
+            } catch {}
+            resolve();
+          });
+        });
+      });
+      req.setTimeout(180_000, () => req.destroy(new Error("download timeout")));
+      req.on("error", reject);
+    };
+    go(url, 8);
+  });
+}
+
+async function downloadUsque() {
+  const asset = usqueAssetName();
+  if (!asset) throw new Error(`no usque build for ${process.platform}/${process.arch}`);
+  ensureDir(ROUTE_DIR);
+  const zipPath = path.join(ROUTE_DIR, "usque.zip");
+  const extractDir = path.join(ROUTE_DIR, "extract");
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  ensureDir(extractDir);
+  const url = `https://github.com/Diniboy1123/usque/releases/download/v${CFG.usqueVersion}/${asset}`;
+  routerLog(`downloading ${asset}`);
+  await httpsDownload(url, zipPath);
+  const unzip = (await which("unzip")) || (isRegularFile("/usr/bin/unzip") ? "/usr/bin/unzip" : null) || (isRegularFile("/bin/unzip") ? "/bin/unzip" : null);
+  let extracted = false;
+  if (unzip) {
+    const r = await runCmd(unzip, ["-o", zipPath, "-d", extractDir], { timeout: 90_000 });
+    extracted = r.code === 0;
+  }
+  if (!extracted) {
+    const r = await runCmd("tar", ["-xf", zipPath, "-C", extractDir], { timeout: 90_000 });
+    extracted = r.code === 0;
+  }
+  if (!extracted) {
+    const py = (await which("python3")) || (await which("python"));
+    if (py) {
+      const r = await runCmd(py, ["-m", "zipfile", "-e", zipPath, extractDir], { timeout: 90_000 });
+      extracted = r.code === 0;
+    }
+  }
+  if (!extracted) {
+    const r = await runCmd("busybox", ["unzip", "-o", zipPath, "-d", extractDir], { timeout: 90_000 });
+    extracted = r.code === 0;
+  }
+  if (!extracted) throw new Error("could not extract usque archive (need unzip, tar, or python3)");
+  const wanted = IS_WIN ? "usque.exe" : "usque";
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else if (e.name === wanted) found.push(full);
+    }
+  };
+  walk(extractDir, 0);
+  if (!found.length) throw new Error("usque archive did not contain the binary");
+  ensureDir(path.dirname(CFG.usque));
+  fs.copyFileSync(found[0], CFG.usque);
+  try {
+    fs.chmodSync(CFG.usque, 0o755);
+  } catch {}
+  try {
+    fs.rmSync(extractDir, { recursive: true, force: true });
+    fs.rmSync(zipPath, { force: true });
+  } catch {}
+  return CFG.usque;
+}
+
+async function ensureUsque() {
+  const override = process.env.ZENDU_USQUE_BIN;
+  if (override && isRegularFile(override)) return override;
+  if (isRegularFile(CFG.usque)) return CFG.usque;
+  const onPath = await which(IS_WIN ? "usque.exe" : "usque");
+  if (onPath) {
+    CFG.usque = onPath;
+    return onPath;
+  }
+  return downloadUsque();
+}
+
+async function ensureRouter({ timeoutMs = 120_000 } = {}) {
+  const st = await routerStatus();
+  if (st && st.ready !== false) return st;
+  if (!st) {
+    await ensureUsque();
+    ensureDir(ROUTE_DIR);
+    ensureDir(CFG.stateDir);
+    const child = spawn(process.execPath, [SELF, "route-serve"], {
+      detached: true,
+      stdio: "ignore",
+      env: process.env,
+      windowsHide: true,
+    });
+    child.unref();
+  }
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    await sleep(700);
+    const next = await routerStatus();
+    if (next) last = next;
+    if (next && next.ready) return next;
+  }
+  throw new Error(`route router did not become ready${last?.lastError ? `: ${last.lastError}` : ""}`);
+}
+
+function freeLocalPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function portOpen(port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.on("connect", () => finish(true));
+    sock.on("error", () => finish(false));
+  });
+}
+
+async function traceThrough(port) {
+  const body = await proxiedGet(`http://127.0.0.1:${port}`, "www.cloudflare.com", "/cdn-cgi/trace", 12_000);
+  const ip = (/^ip=(.+)$/m.exec(body) || [])[1];
+  if (!ip) return null;
+  const warp = (/^warp=(.+)$/m.exec(body) || [])[1] || "";
+  return { ip: ip.trim(), warp: warp.trim() };
+}
+
+function killGen(gen) {
+  if (!gen || gen.killed) return;
+  gen.killed = true;
+  try {
+    gen.proc?.kill("SIGTERM");
+  } catch {}
+  const timer = setTimeout(() => {
+    try {
+      gen.proc?.kill("SIGKILL");
+    } catch {}
+  }, 1_500);
+  if (timer.unref) timer.unref();
+}
+
+async function spawnUsqueGen(usqueBin, genId) {
+  ensureDir(ROUTE_DIR);
+  const cfgPath = path.join(ROUTE_DIR, `config-${genId}.json`);
+  const reg = await runCmd(
+    usqueBin,
+    ["-c", cfgPath, "register", "--accept-tos", "-n", `zenducode-${genId.slice(-6)}`],
+    { timeout: 90_000 },
+  );
+  if (reg.code !== 0 || !isRegularFile(cfgPath)) {
+    const tail = (reg.stderr + reg.stdout).trim().split(/\r?\n/).slice(-2).join(" ").slice(0, 240);
+    throw new Error(`usque register failed (${reg.code}): ${tail || "no output"}`);
+  }
+  const port = await freeLocalPort();
+  const proc = spawn(usqueBin, ["-c", cfgPath, "l4-http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  let exited = false;
+  let exitInfo = "";
+  proc.on("exit", (code, sig) => {
+    exited = true;
+    exitInfo = `code=${code} sig=${sig}`;
+  });
+  proc.on("error", (e) => {
+    exited = true;
+    exitInfo = e.message;
+  });
+  const gen = {
+    id: genId,
+    port,
+    cfgPath,
+    proc,
+    exited: () => exited,
+    exitInfo: () => exitInfo,
+    connections: 0,
+    startedAt: Date.now(),
+    ip: null,
+    warp: "",
+    retiredAt: 0,
+    killed: false,
+  };
+  const deadline = Date.now() + 45_000;
+  for (;;) {
+    if (exited) {
+      killGen(gen);
+      throw new Error(`usque exited early (${exitInfo})`);
+    }
+    if (await portOpen(port, 800)) break;
+    if (Date.now() > deadline) {
+      killGen(gen);
+      throw new Error("usque proxy did not listen in time");
+    }
+    await sleep(400);
+  }
+  let trace = null;
+  const ipDeadline = Date.now() + 40_000;
+  while (Date.now() < ipDeadline && !exited) {
+    trace = await traceThrough(port).catch(() => null);
+    if (trace && trace.ip) break;
+    await sleep(1_000);
+  }
+  if (!trace || !trace.ip) {
+    killGen(gen);
+    throw new Error("could not read exit address through the fresh route");
+  }
+  gen.ip = trace.ip;
+  gen.warp = trace.warp;
+  return gen;
+}
+
+async function startGen({ excludeIp = null, attempts = Math.max(1, CFG.attempts) } = {}) {
+  const usqueBin = await ensureUsque();
+  let lastErr = null;
+  let fallback = null;
+  for (let i = 1; i <= attempts; i++) {
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    let gen = null;
+    try {
+      gen = await spawnUsqueGen(usqueBin, id);
+    } catch (e) {
+      lastErr = e;
+      routerLog(`generation ${id} failed: ${e.message}`);
+      await sleep(800);
+      continue;
+    }
+    if (!excludeIp || gen.ip !== excludeIp) {
+      if (fallback) killGen(fallback);
+      return gen;
+    }
+    routerLog(`generation ${id} reused exit ${gen.ip}; trying another identity`);
+    if (fallback) killGen(fallback);
+    fallback = gen;
+  }
+  if (fallback) return fallback;
+  throw lastErr || new Error("could not start a fresh route");
+}
+
+function pruneRouteConfigs() {
+  try {
+    const files = fs
+      .readdirSync(ROUTE_DIR)
+      .filter((f) => /^config-.*\.json$/.test(f))
+      .map((f) => ({ f, at: fs.statSync(path.join(ROUTE_DIR, f)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    for (const stale of files.slice(8)) {
+      try {
+        fs.rmSync(path.join(ROUTE_DIR, stale.f), { force: true });
+      } catch {}
+    }
+  } catch {}
+}
+
+async function cmdRouteServe() {
+  const existing = await routerStatus();
+  if (existing) return 0;
+  ensureDir(ROUTE_DIR);
+
+  const gens = new Map();
+  let activeId = null;
+  let standby = null;
+  let standbyTask = null;
+  let rotating = null;
+  let ready = false;
+  let lastError = null;
+  let rotations = 0;
+  let shuttingDown = false;
+  const waiters = [];
+  let proxyServer = null;
+  const active = () => (activeId ? gens.get(activeId) || null : null);
+
+  const persist = () => {
+    const a = active();
+    try {
+      writeJson(
+        ROUTER_STATE,
+        {
+          proxyPort: proxyServer?.address()?.port || 0,
+          controlPort: CFG.controlPort,
+          activeId,
+          ip: a?.ip ?? null,
+          backendPort: a?.port ?? null,
+          pid: process.pid,
+          rotations,
+          updatedAt: Date.now(),
+        },
+        0o600,
+      );
+    } catch {}
+  };
+
+  const reapLater = (gen, delayMs) => {
+    const t = setTimeout(() => {
+      if (gen === active()) return;
+      if (gen.connections > 0) return reapLater(gen, 5_000);
+      killGen(gen);
+    }, delayMs);
+    if (t.unref) t.unref();
+  };
+
+  const retire = (gen) => {
+    if (!gen || gen.retiredAt) return;
+    gen.retiredAt = Date.now();
+    // In-flight connections keep draining through this backend; once they close, it is reaped.
+    reapLater(gen, 8_000);
+    const hard = setTimeout(() => killGen(gen), 120_000);
+    if (hard.unref) hard.unref();
+  };
+
+  proxyServer = net.createServer((client) => {
+    client.on("error", () => {});
+    client.pause();
+    let attempt = 0;
+    const connect = () => {
+      if (shuttingDown) return client.destroy();
+      const gen = active();
+      if (!gen || gen.killed || gen.exited()) {
+        if (ready && attempt++ > 20) {
+          client.destroy();
+          return;
+        }
+        const timer = setTimeout(connect, 300);
+        if (timer.unref) timer.unref();
+        return;
+      }
+      const backend = net.connect({ host: "127.0.0.1", port: gen.port });
+      gen.connections++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        gen.connections = Math.max(0, gen.connections - 1);
+        if (gen !== active() && gen.connections === 0) reapLater(gen, 3_000);
+      };
+      backend.once("error", () => {
+        release();
+        client.destroy();
+      });
+      backend.once("connect", () => {
+        client.pipe(backend);
+        backend.pipe(client);
+      });
+      client.once("close", () => {
+        release();
+        try {
+          backend.destroy();
+        } catch {}
+      });
+      backend.once("close", () => {
+        release();
+        try {
+          client.destroy();
+        } catch {}
+      });
+    };
+    if (ready) connect();
+    else {
+      waiters.push(() => connect());
+      const timer = setTimeout(() => {
+        const at = waiters.indexOf(connect);
+        if (at !== -1) waiters.splice(at, 1);
+        client.destroy();
+      }, 120_000);
+      if (timer.unref) timer.unref();
+    }
+  });
+
+  const flushWaiters = () => {
+    for (const wake of waiters.splice(0)) {
+      try {
+        wake();
+      } catch {}
+    }
+  };
+
+  const ensureStandby = () => {
+    if (standby && !standby.killed && !standby.exited()) return Promise.resolve(standby);
+    if (standbyTask) return standbyTask;
+    standbyTask = (async () => {
+      const a = active();
+      try {
+        const gen = await startGen({ excludeIp: a?.ip ?? null });
+        if (standby && standby !== gen) killGen(standby);
+        standby = gen;
+        routerLog(`standby ready ${gen.ip} backend=${gen.port}`);
+        pruneRouteConfigs();
+        return gen;
+      } catch (e) {
+        lastError = `standby: ${e.message}`;
+        routerLog(`standby failed: ${e.message}`);
+        throw e;
+      } finally {
+        standbyTask = null;
+      }
+    })();
+    return standbyTask;
+  };
+
+  const rotate = () => {
+    if (rotating) return rotating;
+    rotating = (async () => {
+      const old = active();
+      let next = null;
+      if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
+        next = standby;
+        standby = null;
+      } else if (standbyTask) {
+        try {
+          await standbyTask;
+        } catch {}
+        if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
+          next = standby;
+          standby = null;
+        }
+      }
+      if (standby && standby !== next) {
+        killGen(standby);
+        standby = null;
+      }
+      if (!next) next = await startGen({ excludeIp: old?.ip ?? null });
+      gens.set(next.id, next);
+      activeId = next.id;
+      ready = true;
+      rotations++;
+      lastError = null;
+      persist();
+      if (old && old !== next) retire(old);
+      routerLog(`rotated ${old?.ip ?? "?"} -> ${next.ip} backend=${next.port}`);
+      flushWaiters();
+      ensureStandby().catch(() => {});
+      return { ok: true, ip: next.ip, prevIp: old?.ip ?? null, port: next.port, rotations };
+    })()
+      .catch((e) => {
+        lastError = e.message;
+        routerLog(`rotate failed: ${e.message}`);
+        throw e;
+      })
+      .finally(() => {
+        rotating = null;
+      });
+    return rotating;
+  };
+
+  const boot = async () => {
+    if (shuttingDown) return;
+    try {
+      const first = await startGen({ excludeIp: null });
+      gens.set(first.id, first);
+      activeId = first.id;
+      ready = true;
+      lastError = null;
+      persist();
+      routerLog(`router ready ip=${first.ip} warp=${first.warp} backend=${first.port} proxy=${proxyServer.address()?.port}`);
+      flushWaiters();
+      ensureStandby().catch(() => {});
+    } catch (e) {
+      lastError = `startup: ${e.message}`;
+      routerLog(`boot failed: ${e.message}`);
+      const timer = setTimeout(boot, 8_000);
+      if (timer.unref) timer.unref();
+    }
+  };
+
+  const controlServer = http.createServer(async (req, res) => {
+    const send = (status, obj) => {
+      const data = JSON.stringify(obj);
+      res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+      res.end(data);
+    };
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    try {
+      if (req.method === "GET" && url.pathname === "/status") {
+        const a = active();
+        return send(200, {
+          ready: Boolean(ready && a && !a.killed && !a.exited()),
+          ip: a?.ip ?? null,
+          port: a?.port ?? null,
+          proxyPort: proxyServer.address()?.port ?? null,
+          controlPort: CFG.controlPort,
+          pid: process.pid,
+          generation: a?.id ?? null,
+          standby: Boolean(standby && !standby.killed && !standby.exited()),
+          standbyIp: standby?.ip ?? null,
+          rotations,
+          starting: !ready && !rotating,
+          rotating: Boolean(rotating),
+          lastError,
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/rotate") {
+        req.resume();
+        try {
+          return send(200, await rotate());
+        } catch (e) {
+          return send(500, { ok: false, error: e.message });
+        }
+      }
+      if (req.method === "POST" && url.pathname === "/shutdown") {
+        send(200, { ok: true });
+        shutdown();
+        return;
+      }
+      send(404, { error: "not found" });
+    } catch (e) {
+      try {
+        send(500, { error: e.message });
+      } catch {}
+    }
+  });
+
+  function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const gen of gens.values()) killGen(gen);
+    if (standby) killGen(standby);
+    try {
+      controlServer.close();
+    } catch {}
+    try {
+      proxyServer.close();
+    } catch {}
+    setTimeout(() => process.exit(0), 300);
+  }
+
+  await new Promise((resolve, reject) => {
+    controlServer.once("error", reject);
+    controlServer.listen(CFG.controlPort, "127.0.0.1", () => resolve());
+  }).catch(async (e) => {
+    if (e.code === "EADDRINUSE") {
+      const st = await routerStatus();
+      if (st) process.exit(0);
+    }
+    routerLog(`control bind failed: ${e.message}`);
+    process.exit(1);
+  });
+
+  await new Promise((resolve, reject) => {
+    proxyServer.once("error", (e) => {
+      if (e.code === "EADDRINUSE") {
+        routerLog(`proxy port ${CFG.warpPort} busy; using an ephemeral port`);
+        proxyServer.listen(0, "127.0.0.1", () => resolve());
+      } else reject(e);
+    });
+    proxyServer.listen(CFG.warpPort, "127.0.0.1", () => resolve());
+  });
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  persist();
+  boot();
+  await new Promise(() => {});
+  return 0;
+}
+
+async function cmdRouteEnsure(argv) {
+  const quietFlag = argv.includes("--quiet");
+  try {
+    const st = await ensureRouter({ timeoutMs: Number(process.env.ZENDU_ROUTE_WAIT_MS || 120_000) });
+    if (!quietFlag) {
+      console.log(`route ready ip=${st.ip ?? "?"} proxy=${localProxyUrl()} control=127.0.0.1:${CFG.controlPort}`);
+    }
+    return 0;
+  } catch (e) {
+    if (!quietFlag) console.error(`route router not ready: ${e.message}`);
+    return 1;
+  }
+}
+
+async function cmdRouteStop() {
+  try {
+    await controlRequest("POST", "/shutdown", 3_000, {});
+    console.log("route router stopped");
+    return 0;
+  } catch (e) {
+    console.error(`route router not running (${e.message})`);
+    return 1;
+  }
+}
+
+async function cmdApi(argv) {
+  // Hand the API server the actual proxy port the router bound (it may differ from the default
+  // when the configured port was busy), then run it in this process so signals reach it.
+  try {
+    const st = await routerStatus();
+    if (st) process.env.ZENDU_WARP_PORT = String(routerProxyPort());
+  } catch {}
+  const apiPath = path.join(path.dirname(SELF), "zenducode-api.mjs");
+  if (!isRegularFile(apiPath)) {
+    console.error(`API server module is missing: ${apiPath}`);
+    return 1;
+  }
+  const mod = await import(pathToFileURL(apiPath).href);
+  return mod.runApi(argv);
+}
+
 /* -------------------------------------------------------------------- warp */
 
 async function warpBin() {
@@ -1045,7 +1827,15 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
       }
     }
 
-    const route = readRoute()?.proxy ?? (useWarp ? CFG.proxy : null);
+    const rootless = useWarp && CFG.routeBackend !== "warp-cli";
+    if (rootless) {
+      try {
+        await ensureRouter({ timeoutMs: CFG.lockWaitMs });
+      } catch (e) {
+        warn(`route router is not ready: ${e.message}`);
+      }
+    }
+    const route = (rootless ? localProxyUrl() : readRoute()?.proxy) ?? (useWarp ? CFG.proxy : null);
     step("exit", "reading current exit address");
     const before = await exitIp(route).catch(() => null);
     info(`current exit ${before ?? "unknown"}`);
@@ -1079,7 +1869,20 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     }
 
     let after = null;
-    if (useWarp) {
+    if (rootless) {
+      step("rotate", "switching to a fresh exit route");
+      try {
+        const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
+        if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "rotation returned no exit address");
+        after = res.ip;
+        info(`new exit ${after}`);
+        step("newip", `new exit ${after}`);
+      } catch (e) {
+        markFailure();
+        step("fail", e.message, false);
+        return { ok: false, reason: "verify", detail: e.message };
+      }
+    } else if (useWarp) {
       const bin = await warpBin();
       if (!bin) {
         markFailure();
@@ -1156,10 +1959,10 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     }
 
     clearFailure();
-    saveRoute(route, after);
+    saveRoute(rootless ? localProxyUrl() : route, after);
     saveState({ lastOkAt: Date.now(), lastIp: after });
     recordReset();
-    return { ok: true, verified: verdict === true, proxy: route, ip: after, before };
+    return { ok: true, verified: verdict === true, proxy: rootless ? localProxyUrl() : route, ip: after, before };
   } finally {
     releaseLock();
   }
@@ -1349,6 +2152,34 @@ async function cmdReset(argv) {
 async function cmdRoute(argv) {
   // A quiet rotation for a live session: fresh egress exit, no auth clear, no engine stop,
   // no usage probe. The running call failed on a spent address and continues on this one.
+  if (argv.includes("--quiet")) quiet = true;
+  if (CFG.routeBackend === "warp-cli") return cmdRouteWarpCli(argv);
+  let gotLock = acquireLock();
+  if (!gotLock) {
+    warn("another reset is already running");
+    return 1;
+  }
+  try {
+    const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000) });
+    const before = st?.ip ?? null;
+    const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
+    if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "route rotation failed");
+    clearFailure();
+    saveRoute(localProxyUrl(), res.ip);
+    saveState({ lastOkAt: Date.now(), lastIp: res.ip });
+    recordReset();
+    if (!quiet) console.log(`route rotated ${before ?? "?"} -> ${res.ip}`);
+    return 0;
+  } catch (e) {
+    markFailure();
+    warn(e.message);
+    return 1;
+  } finally {
+    releaseLock();
+  }
+}
+
+async function cmdRouteWarpCli(argv) {
   let gotLock = acquireLock();
   if (!gotLock) {
     warn("another reset is already running");
@@ -1392,10 +2223,18 @@ async function cmdRoute(argv) {
 }
 
 async function cmdStatus() {
-  const route = readRoute();
   const state = loadState();
-  const warp = await warpBin();
-  const warpStatus = warp ? (await warpCli(warp, ["--accept-tos", "status"], 20_000)).out.split("\n")[0] : "not installed";
+  const rootless = CFG.routeBackend !== "warp-cli";
+  const rst = rootless ? await routerStatus() : null;
+  const route = rst ? { proxy: localProxyUrl(), ip: rst.ip, at: rst.updatedAt || Date.now() } : readRoute();
+  const warp = rootless ? null : await warpBin();
+  const warpStatus = rootless
+    ? rst
+      ? `rootless router ${rst.ready ? "ready" : "starting"} (${rst.rotations} rotations${rst.standby ? ", standby warm" : ""})`
+      : "rootless router not running"
+    : warp
+      ? (await warpCli(warp, ["--accept-tos", "status"], 20_000)).out.split("\n")[0]
+      : "not installed";
   const service = await runCmd(CFG.engine, ["service", "status"], { timeout: 20_000 });
   const url = tunnelUrl();
   const payload = {
@@ -1405,6 +2244,8 @@ async function cmdStatus() {
     web: { host: CFG.host, port: CFG.port, unit: CFG.webUnit },
     service: service.stdout.trim().split("\n")[0] || "unknown",
     route: route ? { proxy: route.proxy, ip: route.ip, at: new Date(route.at).toISOString() } : null,
+    router: rst,
+    api: `http://127.0.0.1:${process.env.ZENDU_API_PORT || 4000}`,
     warp: warpStatus,
     tunnel: url,
     resetsThisHour: resetsLastHour(),
@@ -1427,7 +2268,7 @@ function diskFree() {
 }
 
 async function cmdIp() {
-  const route = readRoute()?.proxy ?? CFG.proxy ?? null;
+  const route = (CFG.routeBackend !== "warp-cli" ? localProxyUrl() : readRoute()?.proxy) ?? CFG.proxy ?? null;
   const direct = await exitIp(null).catch(() => null);
   const routed = route ? await exitIp(route).catch(() => null) : null;
   if (route && routed) {
@@ -1454,15 +2295,29 @@ async function cmdDoctor() {
   const add = (name, ok, note) => checks.push({ name, ok, note });
   add("engine", isFile(CFG.engine), CFG.engine);
   add("config", isFile(CFG.envFile), CFG.envFile);
-  // Egress is direct on a host without a local proxy: no warp entry to report on.
-  const wantsWarp = CFG.warpPort > 0;
-  const warp = wantsWarp ? await warpBin() : null;
-  if (wantsWarp) add("warp-cli", Boolean(warp), warp || "missing");
-  if (warp) {
-    const st = await warpCli(warp, ["--accept-tos", "status"], 15_000);
-    add("warp", /Connected/i.test(st.out), st.out.split("\n")[0]);
+  const rootless = CFG.routeBackend !== "warp-cli";
+  if (rootless) {
+    const rst = await routerStatus();
+    add(
+      "router",
+      Boolean(rst && rst.ready),
+      rst
+        ? rst.ready
+          ? `${rst.ip} (${rst.rotations} rotations${rst.standby ? ", standby warm" : ""})`
+          : rst.lastError || "starting"
+        : "not running (run: zenducode route-ensure)",
+    );
+  } else {
+    // Legacy hosts on the system WARP client.
+    const wantsWarp = CFG.warpPort > 0;
+    const warp = wantsWarp ? await warpBin() : null;
+    if (wantsWarp) add("warp-cli", Boolean(warp), warp || "missing");
+    if (warp) {
+      const st = await warpCli(warp, ["--accept-tos", "status"], 15_000);
+      add("warp", /Connected/i.test(st.out), st.out.split("\n")[0]);
+    }
   }
-  const ip = await exitIp(readRoute()?.proxy ?? null).catch(() => null);
+  const ip = await exitIp(rootless ? localProxyUrl() : readRoute()?.proxy ?? null).catch(() => null);
   add("route", Boolean(ip), ip || "no exit address");
   const url = tunnelUrl();
   if (url) add("tunnel", await tunnelProbe(url), url);
@@ -1592,7 +2447,8 @@ async function cmdWeb(argv) {
 }
 
 function cmdEnv(argv) {
-  const proxy = readRoute()?.proxy ?? CFG.proxy;
+  const rootless = CFG.routeBackend !== "warp-cli";
+  const proxy = (rootless ? localProxyUrl() : readRoute()?.proxy) ?? CFG.proxy;
   const noProxy = ["127.0.0.1", "localhost", "::1", CFG.tunnelExtra].join(",");
   const lines = [
     `export HTTP_PROXY=${proxy}`,
@@ -1601,6 +2457,7 @@ function cmdEnv(argv) {
     `export https_proxy=${proxy}`,
     `export NO_PROXY=${noProxy}`,
     `export no_proxy=${noProxy}`,
+    `export ZENDU_WARP_PORT=${routerProxyPort()}`,
     `export ZENDUCODE_MODEL=${CFG.model}`,
     `export OPENCODE_SERVER_PASSWORD=${CFG.password}`,
   ];
@@ -1669,6 +2526,10 @@ function cmdHelp() {
 
   zenducode                       interactive engine (TUI)
   zenducode run|mini ...          engine one-shot / minimal UI (model pinned)
+  zenducode api [--host H] [--port 4000] [--api-key K]
+                                  OpenAI + Anthropic (Claude Code) compatible API server
+  zenducode route-ensure          start the rootless exit router (no root needed)
+  zenducode route-stop            stop the rootless exit router
   zenducode reset [flags]         hot reset: new exit, tunnel stays up
       --force-rotate              skip the check-first probe
       --detach                    start the reset in the background
@@ -1712,6 +2573,15 @@ async function main() {
   switch (cmd) {
     case "route":
       return cmdRoute(argv.slice(1));
+    case "route-serve":
+      return cmdRouteServe(argv.slice(1));
+    case "route-ensure":
+    case "ensure-route":
+      return cmdRouteEnsure(argv.slice(1));
+    case "route-stop":
+      return cmdRouteStop(argv.slice(1));
+    case "api":
+      return cmdApi(argv.slice(1));
     case "reset":
       return cmdReset(argv.slice(1));
     case "status":
