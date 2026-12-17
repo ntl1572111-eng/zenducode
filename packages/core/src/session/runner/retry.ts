@@ -34,7 +34,7 @@ export interface Decision {
 }
 
 /** How long the fresh route gets to settle before the call is sent again. */
-const ROTATE_SETTLE_MS = 2_000
+const ROTATE_SETTLE_MS = 50
 
 export const policy = (sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {

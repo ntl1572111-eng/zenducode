@@ -16,14 +16,14 @@ import { spawn } from "node:child_process"
  */
 const COMMAND = process.env.ZENDU_ROUTE_CMD ?? "/usr/local/bin/zenducode"
 const ARGS = (process.env.ZENDU_ROUTE_ARGS ?? "route --quiet").split(/\s+/).filter(Boolean)
-const TIMEOUT_MS = Number(process.env.ZENDU_ROUTE_TIMEOUT_MS ?? 180_000)
-const COOLDOWN_MS = Number(process.env.ZENDU_ROUTE_COOLDOWN_MS ?? 1_500)
+const TIMEOUT_MS = Number(process.env.ZENDU_ROUTE_TIMEOUT_MS ?? 600_000)
+const COOLDOWN_MS = Number(process.env.ZENDU_ROUTE_COOLDOWN_MS ?? 1_000)
 // Parallel callers that arrive while a rotation runs share it through `inflight`. This gap only
 // spaces out separate attempts after one failed.
-const ATTEMPT_GAP_MS = 2_000
+const ATTEMPT_GAP_MS = 500
 
 /** How many rotations one model call may spend before the failure is returned. */
-export const ROTATIONS_PER_CALL = 10
+export const ROTATIONS_PER_CALL = 100
 
 const QUOTA_TEXT =
   /free usage|usage limit|quota (exceeded|reached|exhausted)|limit reached|insufficient (quota|credits|balance)|out of credits|too many requests/i

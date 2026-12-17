@@ -73,16 +73,24 @@ Inside the TUI: `/reset` and `/zreset` open a live dialog that streams the rotat
 
 ## Rootless exit router
 
-`zenducode route-ensure` starts a small Node.js TCP dispatcher on `127.0.0.1:40000` plus a
-control endpoint on `127.0.0.1:40001`. Behind it are two `usque` (userspace MASQUE/WARP)
-identities: the active one on a private loopback port and a pre-warmed standby.
+`zenducode route-ensure` starts a small Node.js TCP dispatcher on `127.0.0.1:40000` plus an HTTP
+control endpoint on `127.0.0.1:40001`. Behind it is a FIFO queue of clean `usque` (userspace
+MASQUE/WARP) identities on private loopback ports, provisioned and replenished continuously in
+the background (`ZENDU_QUEUE_SIZE` standbys, `ZENDU_QUEUE_CONCURRENCY` at a time). No root, no
+kernel modules, no system packages; `usque` downloads into `<state>/bin` on first run.
 
 - Every client connection (TUI engine, API server, `curl -x`) dials the fixed proxy port.
-- On a free-tier limit the active identity is retired and the standby takes over immediately for
-  new connections. The old identity is drained: connections already in flight finish on the old
-  exit, then it is reaped and a new standby is warmed for the next rotation.
-- The router state is `<state>/router.json`, logs in `<state>/router.log`, `usque` configs in
-  `<state>/usque/config-*.json` (pruned to the newest 8).
+- The active exit is the head of the queue. On a free-tier limit the router retires it and
+  switches new connections to the next clean queued exit in milliseconds. Connections already
+  in flight keep draining on the old exit (streaming responses finish untouched), then it is
+  reaped and its slot is immediately re-provisioned with a fresh identity.
+- If the queue is empty, new connections wait on the front port instead of failing; they are
+  released the moment a clean exit becomes ready. No 503s, no dropped requests.
+- Each queued identity is verified fresh: its own usque registration, `warp=on` via
+  `/cdn-cgi/trace`, and an exit IP not seen in the spent/active/queued sets. Set
+  `ZENDU_QUEUE_PROBE=1` to additionally spend a one-token completion per candidate (costs quota).
+- The router state is `<state>/router.json`, logs in `<state>/router.log`, slot configs in
+  `<state>/queue/slot-*/config-*.json` (pruned to the newest two per slot).
 - Control API: `GET /status`, `POST /rotate`, `POST /shutdown` on `127.0.0.1:40001`.
 
 Rotation is silent. When the engine's model call hits the quota line it rotates, waits a short
@@ -97,7 +105,7 @@ zenducode api --port 4100 --api-key sk-local
 ```
 
 Flags: `--host`, `--port`, `--model`, `--api-key`. Environment: `ZENDU_API_HOST`,
-`ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 10).
+`ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 100).
 
 OpenAI-compatible:
 
@@ -159,6 +167,10 @@ ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
 ZENDU_PROXY=http://127.0.0.1:40000
 ZENDU_WARP_PORT=40000
 ZENDU_ROUTE_BACKEND=rootless
+ZENDU_QUEUE_SIZE=4
+ZENDU_QUEUE_CONCURRENCY=3
+ZENDU_QUEUE_PROBE=0
+ZENDU_QUEUE_WAIT_MS=600000
 ZENDU_MAX_PER_HOUR=30
 ZENDU_ATTEMPTS=3
 ZENDU_WAIT_MS=60000

@@ -26,9 +26,10 @@ const QUOTA_RE =
 const isQuota = (status, text) => status === 402 || status === 429 || QUOTA_RE.test(text || "");
 
 const DEFAULT_FREE_MODELS = [
-  "deepseek-v4.1-flash-free",
+  // Wire ids from https://opencode.ai/inference/openai/v1/models
+  "deepseek-v4.1-flash-free", // DeepSeek V4.1 Flash 1214 Free (canonical deepseek/deepseek-v4.1-flash-1214)
   "big-pickle",
-  "muse-spark-1.3-contributor-free",
+  "mimo-v2.6-flash-free",
 ];
 
 /* ------------------------------------------------------------ proxy transport */
@@ -198,7 +199,7 @@ function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, 
       fail(new Error("upstream request timeout"));
     }, timeoutMs);
 
-    connectThroughProxy(proxyHost, proxyPort, host, port, 30_000)
+    connectThroughProxy(proxyHost, proxyPort, host, port, Number(process.env.ZENDU_API_CONNECT_TIMEOUT_MS || 600_000))
       .then((socket) => {
         sock = socket;
         if (settled) {
@@ -368,7 +369,9 @@ class RouteControl {
 
   async ensure() {
     const st = await this.status();
-    if (st && st.ready !== false) return st;
+    // The daemon is enough: its front proxy queues connections while a clean exit is being
+    // prepared, so requests do not need to wait for ready here.
+    if (st) return st;
     await new Promise((resolve) => {
       let child;
       try {
@@ -398,13 +401,28 @@ class RouteControl {
     }
   }
 
-  rotate() {
+  /** Current rotation counter, so a request only rotates the route it actually failed on. */
+  async generation() {
+    const st = await this.status();
+    return st && st.rotations !== undefined ? st.rotations : null;
+  }
+
+  rotate(sinceGeneration = null) {
     if (this.rotating) return this.rotating;
     this.rotating = (async () => {
       try {
         await this.ensure();
-        const res = await this.control("POST", "/rotate", 180_000);
-        this.log(`route rotated -> ${res.body?.ip || "?"}`);
+        // Another caller (engine or parallel API request) already swapped the exit after this
+        // request was sent: just retry on the fresh active route instead of burning another exit.
+        if (sinceGeneration !== null) {
+          const st = await this.status();
+          if (st && st.rotations !== undefined && st.rotations !== sinceGeneration) {
+            this.log(`route already rotated (${sinceGeneration} -> ${st.rotations}); reusing ${st.ip || "?"}`);
+            return { ok: true, ip: st.ip, alreadyRotated: true };
+          }
+        }
+        const res = await this.control("POST", "/rotate", Number(process.env.ZENDU_API_ROTATE_TIMEOUT_MS || 600_000));
+        this.log(`route rotated -> ${res.body?.ip || "?"} (queue ${res.body?.queue ?? "?"})`);
         return res.body;
       } catch (e) {
         // The router may have been restarted between requests: try once more through the helper CLI.
@@ -621,6 +639,7 @@ function mapModel(requested, defaultModel) {
   // Only pass through names that look like the pinned model or another plain upstream id; client
   // aliases such as gpt-*, claude-* or provider/... resolve to the pinned model instead of 404.
   if (want === upstreamDefault) return want;
+  if (/deepseek[-_/]?v?4\.1[-_]flash[-_]?(1214|free)/i.test(String(requested || ""))) return upstreamDefault;
   if (/^(claude|gpt|o[0-9]|chatgpt|gemini|deepseek-chat|deepseek-reasoner)/i.test(want)) return upstreamDefault;
   if (requested && String(requested).includes("/") && !String(requested).startsWith("opencode/")) return upstreamDefault;
   if (/^[a-z0-9][a-z0-9._-]*$/i.test(want) && DEFAULT_FREE_MODELS.includes(want)) return want;
@@ -738,11 +757,12 @@ Environment:
     };
     let rotations = 0;
     let soft = 0;
-    const MAX_ROTATIONS = Math.max(4, Number(process.env.ZENDU_API_MAX_ROTATIONS || 10));
+    const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 100));
     for (;;) {
       // Any request that arrives while another rotation is in flight waits here, so it always
       // leaves on the fresh route instead of racing the spent one.
       await route.waitForRotation();
+      const generation = await route.generation();
       let res;
       try {
         res = await proxyRequest({
@@ -771,10 +791,10 @@ Environment:
         rotations++;
         log(`upstream quota (${res.status}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
         try {
-          await route.rotate();
+          await route.rotate(generation);
         } catch (e) {
-          log(`rotation failed: ${e.message}`);
-          await sleep(2_000);
+          log(`rotation waiting for a clean exit: ${e.message}`);
+          await sleep(1_000);
         }
         continue;
       }

@@ -281,3 +281,31 @@ This box has a fresh network identity and is the right place to close the remain
 - No root required for anything in the default path; same route for TUI and API; rotation silent
   to the user; one-line install; both archs built by CI; no bogus update prompt; embedded web UI;
   API must stay drop-in for OpenAI SDK and Claude Code/Anthropic clients.
+
+## 10. Queue router upgrade (2026-12-17, this pass)
+
+- `zenducode.mjs` now runs a FIFO clean-exit queue on the same fixed front port
+  (`ZENDU_WARP_PORT`, default 40000) with HTTP control on `+1` (40001). `ZENDU_QUEUE_SIZE`
+  (default 4) pre-warmed exits are kept ready; provisioning runs `ZENDU_QUEUE_CONCURRENCY`
+  (default 3) at a time. Each candidate is a fresh `usque` registration verified via
+  `/cdn-cgi/trace` (`warp=on`) and an IP not already spent/active/queued. `ZENDU_QUEUE_PROBE`
+  defaults to `0` (trace-based freshness, no quota spent); set `1` to add a 1-token upstream
+  probe per candidate.
+- Front proxy queues client connections when no clean exit is ready (wait up to
+  `ZENDU_QUEUE_WAIT_MS`, default 600000) and releases them as soon as one lands; no 503s.
+- Rotation retires the active exit, switches new connections to the next queued exit instantly,
+  and lets in-flight connections drain on the old backend (`ZENDU_QUEUE_DRAIN_MS`, default
+  120000) before reaping and refilling its slot. Dead active exits are replaced automatically.
+- `zenducode-api.mjs`: rotation calls coalesce and are generation-aware (a request only rotates
+  the exit it actually failed on), `ZENDU_API_MAX_ROTATIONS` default 100, connect timeout
+  600s; streaming/non-streaming OpenAI and Anthropic endpoints retry the same request on the
+  fresh exit before any bytes reach the client.
+- Engine: `ROTATIONS_PER_CALL=100`, route command timeout 600s, cooldown 1s, attempt gap 500ms,
+  settle delay 50ms; rotated retries remain silent (no toast/retry row).
+- Model check: upstream `/v1/models` lists `deepseek-v4.1-flash-free` as **DeepSeek V4.1 Flash
+  1214 Free** (`canonical_id: deepseek/deepseek-v4.1-flash-1214`); API maps any client alias
+  (`deepseek/deepseek-v4.1-flash-1214`, `deepseek-v4.1-flash-1214`, claude/gpt names) onto the
+  wire id `deepseek-v4.1-flash-free`.
+- Verified locally: queue provision/refill, `/rotate` keeps an already-open tunnel on the old
+  exit while new tunnels use the new IP, active usque kill auto-swaps in ~2s, and a mock upstream
+  confirmed two parallel streaming API requests survive one 429 rotation and both complete.
