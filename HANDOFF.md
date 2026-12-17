@@ -45,16 +45,18 @@ pushed files one by one through the GitHub Contents API because the Windows work
 
 ---
 
-## 3. CI build in flight
+## 3. CI build — DONE (run 50035712271, success)
 
 - Workflow: `.github/workflows/build-zenducode.yml` (`workflow_dispatch`, input `target` default
   `all`).
 - Run **50035712271**, dispatched 2026-12-17T10:51:16Z on `main` HEAD `5d11181` (engine source is
   identical to `cec4c4a`; the last commit only touched `zenducode.mjs`).
-- Expected timing (same as earlier run 49550630196): `web` job ~30 min, each `build` matrix leg
-  ~3 min, then `publish`.
-- Last observed state: `web` = success (18:21 local / 11:21 UTC), both `build` legs running
-  (linux-arm64 and linux-x64).
+- **Finished `completed / success` at 2026-12-17T11:24:38Z** (`web` success, both `build` legs
+  linux-arm64 + linux-x64 success, `publish` success).
+- Release `v1.0` was updated at 2026-12-17T11:24:36Z:
+  - `zenducode-linux-arm64` — 266,259,448 B + `zenducode-linux-arm64.sha256` (88 B)
+  - `zenducode-linux-x64` — 272,779,440 B + `zenducode-linux-x64.sha256` (86 B)
+- Timing reference for future runs: `web` ~30 min, each `build` matrix leg ~3 min, `publish` ~25 s.
 - `publish` job (needs `build`, `contents: write`): downloads artifacts matching
   `zenducode-linux-*` with `merge-multiple: true`, creates release `v1.0` if missing, then
   `gh release upload v1.0 --clobber dist/zenducode-linux-*`.
@@ -203,8 +205,9 @@ installer fetches helper scripts from `main` (`ZENDUCODE_REF`) and the engine fr
 
 This box has a fresh network identity and is the right place to close the remaining gaps.
 
-1. **Confirm CI finished and release `v1.0` has fresh arm64/x64 assets** (section 3). Compare
-   `updated_at` to 2026-12-17 and check both `.sha256` files exist.
+1. **CI already verified from Windows**: run 50035712271 succeeded and release `v1.0` holds fresh
+   2026-12-17 arm64/x64 assets + `.sha256` (section 3). On this box, confirm the arm64 download
+   actually works (`curl -fL` the asset or just run the installer) and check its sha256.
 2. **Run `install.sh` as a non-root user** (do not use `--with-service`), because `bash` on
    Windows never executed the script for real:
    ```bash
