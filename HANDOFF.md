@@ -309,3 +309,25 @@ This box has a fresh network identity and is the right place to close the remain
 - Verified locally: queue provision/refill, `/rotate` keeps an already-open tunnel on the old
   exit while new tunnels use the new IP, active usque kill auto-swaps in ~2s, and a mock upstream
   confirmed two parallel streaming API requests survive one 429 rotation and both complete.
+
+## 11. Windows x64 build + rootless install (2026-12-18)
+
+- CI now builds `windows-x64` alongside `linux-x64`/`linux-arm64` from the same ubuntu job
+  (`OPENCODE_TARGET=windows-x64`), packages `zenducode-windows-x64.exe`, and runs it on a
+  `windows-latest` smoke job (`--version`) before publishing to release `v1.0`. Linux x64 also
+  gets an `--version` smoke step on the ubuntu runner.
+- `install.ps1` is the no-admin Windows installer: engine under `%LOCALAPPDATA%\zenducode\bin`,
+  helpers under `...\lib`, state under `...\state`, config under `%APPDATA%\zenducode`, wrapper
+  `zenducode.cmd` added to the per-user PATH only. Node 18+ is downloaded as a user-local zip if
+  missing. No service, driver, firewall rule, or elevation.
+- `zenducode-win-wrapper.mjs` mirrors the Linux wrapper: helper commands go to
+  `node zenducode.mjs ...`; engine commands receive the route env (`HTTP(S)_PROXY` on
+  `127.0.0.1:ZENDU_WARP_PORT`, `NO_PROXY` for localhost) and the pinned model.
+- Engine route rotation on Windows uses `ZENDU_ROUTE_SCRIPT` (helper path) with
+  `ZENDU_ROUTE_ARGS="route --quiet"`, spawned by the same Node binary; this avoids `.cmd`
+  spawn quirks and paths with spaces. Linux keeps `ZENDU_ROUTE_CMD` as before.
+- API verified on the latest helper against a mock upstream: `/v1/models` lists the current free
+  models (`deepseek-v4.1-flash-free`, `big-pickle`, `mimo-v2.6-flash-free`), OpenAI streaming and
+  Anthropic `/v1/messages` both survive a 429 + one route rotation and return complete responses.
+  Latest `zenducode-linux-x64` release asset matches its `.sha256` and contains the embedded web
+  archive; x64 execution smoke runs in CI on the ubuntu x64 runner.

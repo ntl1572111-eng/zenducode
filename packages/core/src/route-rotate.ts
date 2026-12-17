@@ -15,6 +15,9 @@ import { spawn } from "node:child_process"
  * the route once per caller.
  */
 const COMMAND = process.env.ZENDU_ROUTE_CMD ?? "/usr/local/bin/zenducode"
+// Windows has no shell wrapper in the spawn path: run the helper script with this same Node
+// binary instead, so paths with spaces and the .cmd indirection never matter.
+const SCRIPT = process.env.ZENDU_ROUTE_SCRIPT ?? ""
 const ARGS = (process.env.ZENDU_ROUTE_ARGS ?? "route --quiet").split(/\s+/).filter(Boolean)
 const TIMEOUT_MS = Number(process.env.ZENDU_ROUTE_TIMEOUT_MS ?? 600_000)
 const COOLDOWN_MS = Number(process.env.ZENDU_ROUTE_COOLDOWN_MS ?? 1_000)
@@ -55,7 +58,10 @@ const run = () =>
       clearTimeout(timer)
       resolve(value)
     }
-    const child = spawn(COMMAND, ARGS, { stdio: "ignore", windowsHide: true })
+    const child = spawn(SCRIPT ? process.execPath : COMMAND, SCRIPT ? [SCRIPT, ...ARGS] : ARGS, {
+      stdio: "ignore",
+      windowsHide: true,
+    })
     const timer = setTimeout(() => {
       try {
         child.kill("SIGKILL")

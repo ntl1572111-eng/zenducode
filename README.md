@@ -1,7 +1,7 @@
 # ZenduCode
 
-Self-hosted coding agent for Linux x86_64 and aarch64. One binary, one wrapper, one config file —
-with a rootless exit route that rotates on its own when the free tier runs dry.
+Self-hosted coding agent for Linux x86_64/aarch64 and Windows x64. One binary, one wrapper, one
+config file — with a rootless exit route that rotates on its own when the free tier runs dry.
 
 ![ZenduCode TUI](docs/screenshot.png)
 
@@ -39,15 +39,31 @@ Then:
 zenducode
 ```
 
+Windows x64, no administrator rights:
+
+```powershell
+irm https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.ps1 | iex
+```
+
+The PowerShell installer puts everything under `%LOCALAPPDATA%\zenducode` (engine, helpers,
+state, `usque.exe`) and `%APPDATA%\zenducode` (config), writes `zenducode.cmd`, and adds only
+that user folder to your **user** PATH. It never touches the machine PATH, services, drivers, or
+Program Files. If Node.js 18+ is missing it downloads a user-local Node.js zip.
+
+```powershell
+zenducode
+zenducode api --port 4000
+```
+
 The engine never asks to update itself. Updates come from rerunning this installer — the upstream
 release feed is not used.
 
 ## Requirements
 
-- Linux **x86_64** or **aarch64** (the installer picks the matching engine)
+- Linux **x86_64** or **aarch64**, or Windows **x64** (the installer picks the matching engine)
 - Node.js 18+ (user-local copy installed automatically if missing)
 - Outbound HTTPS to `github.com`, `opencode.ai` and Cloudflare WARP endpoints
-- No root for anything in the default install
+- No root on Linux, no administrator rights on Windows, for anything in the default install
 
 ## Commands
 
