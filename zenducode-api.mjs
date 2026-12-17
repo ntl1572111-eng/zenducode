@@ -757,7 +757,11 @@ Environment:
     };
     let rotations = 0;
     let soft = 0;
+    let dryStreak = 0;
+    let waitedDry = false;
     const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 100));
+    const DRY_WAIT = process.env.ZENDU_API_DRY_WAIT !== "0";
+    const DRY_WAIT_MAX_S = Math.max(60, Number(process.env.ZENDU_API_DRY_WAIT_MAX_S || 7200));
     for (;;) {
       // Any request that arrives while another rotation is in flight waits here, so it always
       // leaves on the fresh route instead of racing the spent one.
@@ -788,6 +792,19 @@ Environment:
         text = await readStream(res.stream, 2 * 1024 * 1024);
       } catch {}
       if (isQuota(res.status, text) && rotations < MAX_ROTATIONS) {
+        const retryAfter = Number(res.headers["retry-after"] || 0);
+        // When every exit comes back spent with a long retry-after, the quota is dry for the
+        // whole pool, not just this IP. Stop burning identities and wait out the window once.
+        if (DRY_WAIT && retryAfter >= 60) dryStreak++;
+        else dryStreak = 0;
+        if (DRY_WAIT && !waitedDry && dryStreak >= 3 && retryAfter <= DRY_WAIT_MAX_S) {
+          waitedDry = true;
+          dryStreak = 0;
+          const waitS = Math.min(retryAfter, DRY_WAIT_MAX_S) + 2;
+          log(`upstream quota dry on every exit (retry-after ${retryAfter}s); holding request ${waitS}s`);
+          await sleep(waitS * 1000);
+          continue;
+        }
         rotations++;
         log(`upstream quota (${res.status}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
         try {
