@@ -1,27 +1,37 @@
 # ZenduCode
 
 Self-hosted coding agent for Linux x86_64 and aarch64. One binary, one wrapper, one config file —
-with an exit route you can rotate when the free tier runs dry.
+with a rootless exit route that rotates on its own when the free tier runs dry.
 
 ![ZenduCode TUI](docs/screenshot.png)
 
 ## Install
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
-```
-
-With the systemd units:
+No root. Everything lives under your home directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash -s -- --with-service
+curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | bash
 ```
 
-The installer drops the engine in `/opt/zenducode/bin/zenducode`, the helper in
-`/usr/local/lib/zenducode/zenducode.mjs`, the wrapper in `/usr/local/bin/zenducode`, and a config in
-`/etc/zenducode/zenducode.env`. It also installs the **Cloudflare WARP client** if missing
-(apt / dnf / AUR `cloudflare-warp-bin`), registers it, switches it to proxy mode on port `40000`,
-connects, and waits until the proxy answers with `warp=on`.
+The installer writes:
+
+| What | Where (user install) | Where (root install) |
+| --- | --- | --- |
+| engine | `~/.local/lib/zenducode/bin/zenducode` | `/opt/zenducode/bin/zenducode` |
+| helper | `~/.local/lib/zenducode/zenducode.mjs` | `/usr/local/lib/zenducode/zenducode.mjs` |
+| API module | `~/.local/lib/zenducode/zenducode-api.mjs` | `/usr/local/lib/zenducode/zenducode-api.mjs` |
+| wrapper | `~/.local/bin/zenducode` | `/usr/local/bin/zenducode` |
+| config | `~/.config/zenducode/zenducode.env` | `/etc/zenducode/zenducode.env` |
+| state | `~/.local/state/zenducode` | `/var/lib/zenducode` |
+
+If Node.js 18+ is missing, the installer downloads a user-local Node.js into
+`~/.local/lib/zenducode/node` — no package manager, no sudo. At the end it warms the rootless
+router, which downloads the userspace `usque` WARP client into
+`<state>/bin/usque` (no kernel module, no system service, no `warp-cli`).
+
+Use `--with-service` as root if you also want systemd units (`zenducode-router`,
+`zenducode-api`, `zenducode-web`, `zenducode-watch`, `zenducode-service`). The legacy system
+`warp-cli` backend remains available as root with `--with-warp-cli`.
 
 Then:
 
@@ -35,9 +45,9 @@ release feed is not used.
 ## Requirements
 
 - Linux **x86_64** or **aarch64** (the installer picks the matching engine)
-- Node.js 18+ (installed automatically if missing)
-- root for install, not for use
-- Cloudflare WARP reachable on first run — the installer registers it
+- Node.js 18+ (user-local copy installed automatically if missing)
+- Outbound HTTPS to `github.com`, `opencode.ai` and Cloudflare WARP endpoints
+- No root for anything in the default install
 
 ## Commands
 
@@ -45,10 +55,14 @@ release feed is not used.
 | --- | --- |
 | `zenducode` | start the TUI |
 | `zenducode run "prompt"` | one-shot, model pinned |
-| `zenducode reset --force-rotate` | rotate the WARP exit now |
+| `zenducode api` | OpenAI + Anthropic (Claude Code) compatible API server on `127.0.0.1:4000` |
+| `zenducode route-ensure` | start (or wait for) the rootless exit router |
+| `zenducode route-stop` | stop the rootless exit router |
+| `zenducode route --quiet` | rotate to a fresh exit, nothing else touched |
+| `zenducode reset --force-rotate` | rotate the exit now |
 | `zenducode reset --force-rotate --progress` | same, one line per step |
-| `zenducode status` | engine, route, tunnel, reset budget |
-| `zenducode doctor` | nine checks, `ok` or the reason |
+| `zenducode status` | engine, route, router, tunnel, reset budget |
+| `zenducode doctor` | checks, `ok` or the reason |
 | `zenducode ip` | current exit address |
 | `zenducode pair` | pair link + QR for a browser or phone |
 | `zenducode service start` | background service (port 49374) |
@@ -57,10 +71,70 @@ release feed is not used.
 
 Inside the TUI: `/reset` and `/zreset` open a live dialog that streams the rotation steps.
 
+## Rootless exit router
+
+`zenducode route-ensure` starts a small Node.js TCP dispatcher on `127.0.0.1:40000` plus a
+control endpoint on `127.0.0.1:40001`. Behind it are two `usque` (userspace MASQUE/WARP)
+identities: the active one on a private loopback port and a pre-warmed standby.
+
+- Every client connection (TUI engine, API server, `curl -x`) dials the fixed proxy port.
+- On a free-tier limit the active identity is retired and the standby takes over immediately for
+  new connections. The old identity is drained: connections already in flight finish on the old
+  exit, then it is reaped and a new standby is warmed for the next rotation.
+- The router state is `<state>/router.json`, logs in `<state>/router.log`, `usque` configs in
+  `<state>/usque/config-*.json` (pruned to the newest 8).
+- Control API: `GET /status`, `POST /rotate`, `POST /shutdown` on `127.0.0.1:40001`.
+
+Rotation is silent. When the engine's model call hits the quota line it rotates, waits a short
+settle, and sends the same call again on the fresh exit — no toast, no retry row, no failure text
+on screen. `zenducode route --quiet` does the same rotation from the CLI.
+
+## API server
+
+```bash
+zenducode api                       # 127.0.0.1:4000, through the same router as the TUI
+zenducode api --port 4100 --api-key sk-local
+```
+
+Flags: `--host`, `--port`, `--model`, `--api-key`. Environment: `ZENDU_API_HOST`,
+`ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 10).
+
+OpenAI-compatible:
+
+- `GET /v1/models`, `GET /v1/models/:id`
+- `POST /v1/chat/completions` (streaming SSE and non-streaming, tool calls translated)
+
+Anthropic / Claude Code compatible:
+
+- `POST /v1/messages` (streaming SSE and non-streaming, tool use translated)
+- `POST /v1/messages/count_tokens`
+- `GET /v1/models` for Claude Code model discovery
+
+Any client model name is mapped to the pinned default
+`opencode/deepseek-v4.1-flash-free` (override with `--model`). Requests ride the same router
+proxy; on a quota reply the server rotates the router and retries the upstream call, keeping the
+client's connection open.
+
+Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+export ANTHROPIC_AUTH_TOKEN=unused
+claude
+```
+
+OpenAI SDK clients:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:4000/v1", api_key="unused")
+```
+
 ## Reset and rotation
 
-The engine dials through `http://127.0.0.1:40000`, the WARP proxy. Rotating means: rotate the WARP
-keys, reconnect, wait for a different exit, then probe the free tier on the new address.
+The router works in userspace, so nothing depends on `systemctl` or `/etc`. `zenducode reset`
+keeps the tunnel: it rotates via the router, verifies the exit address changed through the proxy,
+and records the reset.
 
 ```bash
 zenducode reset --force-rotate            # rotate regardless of the quota check
@@ -68,83 +142,88 @@ zenducode reset --force-rotate --cold     # also stop running engines first
 zenducode reset --force-rotate --detach   # background it, keep the session up
 ```
 
-On a spent exit the agent rotates and continues on its own — the only signal is a toast. Nothing
-interrupts the turn.
-
-If rotation reports `route unchanged`, the engine is not on the proxy. Check:
+Check the route:
 
 ```bash
 zenducode env | grep -i proxy       # must show http://127.0.0.1:40000
 curl -x http://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep warp=on
+curl -s http://127.0.0.1:40001/status
 ```
 
 ## Config
 
-`/etc/zenducode/zenducode.env`:
+`~/.config/zenducode/zenducode.env` (user install) or `/etc/zenducode/zenducode.env` (root):
 
 ```bash
 ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
 ZENDU_PROXY=http://127.0.0.1:40000
 ZENDU_WARP_PORT=40000
+ZENDU_ROUTE_BACKEND=rootless
 ZENDU_MAX_PER_HOUR=30
 ZENDU_ATTEMPTS=3
 ZENDU_WAIT_MS=60000
-ZENDU_STATE_DIR=/var/lib/zenducode
+ZENDU_COOLDOWN_MS=600000
+ZENDU_STATE_DIR=/home/you/.local/state/zenducode
+ZENDU_API_HOST=127.0.0.1
+ZENDU_API_PORT=4000
 export OPENCODE_RESUME_COMMAND=zenducode
 ```
 
-`OPENCODE_RESUME_COMMAND` is what the TUI prints after `Ctrl+C` (`Continue  zenducode -s ses_…`).
+Environment variables override the file. `OPENCODE_RESUME_COMMAND` is what the TUI prints after
+`Ctrl+C` (`Continue  zenducode -s ses_...`).
 
-## Services
+## Services (root, optional)
 
-`--with-service` installs three units:
+`--with-service` installs five units:
 
 | Unit | Role |
 | --- | --- |
+| `zenducode-router` | rootless exit router (`route-serve`) |
+| `zenducode-api` | OpenAI + Anthropic compatible API on `127.0.0.1:4000` |
 | `zenducode-web` | `serve` on `${ZENDU_HOST}:${ZENDU_PORT}` (default `0.0.0.0:4096`) |
 | `zenducode-watch` | auto-rotate on limit |
 | `zenducode-service` | background service for pair links |
 
 ```bash
-systemctl status zenducode-web zenducode-watch zenducode-service
-journalctl -u zenducode-watch -f
+systemctl status zenducode-router zenducode-api zenducode-web
+journalctl -u zenducode-api -f
 ```
 
-The web server prints a fresh password on every restart — re-pair after restarting it.
+## Build
+
+Engine and embedded web UI are built on GitHub Actions
+(`.github/workflows/build-zenducode.yml`, `workflow_dispatch`) for `linux-x64` and
+`linux-arm64`. The `publish` job uploads `zenducode-linux-x64`, `zenducode-linux-arm64` and their
+`.sha256` files to release `v1.0` with `--clobber`.
 
 ## Update
 
-Rerun the installer. It backs up the previous engine to
-`/opt/zenducode/bin/zenducode.bak.<timestamp>` and leaves `/etc/zenducode/zenducode.env` alone.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | sudo bash
-```
+Rerun the installer. It backs up the previous engine next to the binary
+(`zenducode.bak.<timestamp>`) and leaves the config file alone.
 
 ## Uninstall
 
+User install:
+
 ```bash
-sudo systemctl disable --now zenducode-web zenducode-watch zenducode-service 2>/dev/null
+rm -rf ~/.local/lib/zenducode ~/.local/state/zenducode ~/.config/zenducode
+rm -f ~/.local/bin/zenducode
+```
+
+Root install with units:
+
+```bash
+sudo systemctl disable --now zenducode-router zenducode-api zenducode-web zenducode-watch zenducode-service 2>/dev/null
 sudo rm -f /etc/systemd/system/zenducode-*.service
 sudo rm -rf /opt/zenducode /usr/local/lib/zenducode /etc/zenducode /var/lib/zenducode
 sudo rm -f /usr/local/bin/zenducode
-```
-
-## Layout
-
-```
-/opt/zenducode/bin/zenducode        engine
-/usr/local/lib/zenducode/zenducode.mjs   helper (reset, status, pair, watch)
-/usr/local/bin/zenducode            wrapper (route, model pin, logo)
-/etc/zenducode/zenducode.env        config
-/var/lib/zenducode                  reset state and lock
 ```
 
 ## Notes
 
 - Engines embed the full web UI (Rune wasm bundle) alongside the TUI and the API: `zenducode web`
   and `zenducode pair` serve a complete browser app.
-- `zenducode reset` writes to `/var/lib/zenducode` — keep that on persistent storage.
+- The rootless router needs only outbound HTTPS; `usque` is downloaded once into the state dir.
 - Source is this repository. Engine builds are produced from `packages/cli` with `bun run build`
   (targets `linux-x64` and `linux-arm64`). The web bundle is built first from `packages/desktop`
   with `pwsh -NoProfile -File scripts/web.ps1 -NoServe` and placed at `packages/desktop/target/web`.
