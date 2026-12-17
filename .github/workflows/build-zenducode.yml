@@ -136,3 +136,31 @@ jobs:
             zenducode-${{ matrix.target }}
             zenducode-${{ matrix.target }}.sha256
           retention-days: 30
+
+  publish:
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zenducode-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish assets to release
+        env:
+          RELEASE_TAG: v1.0
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          ls -l dist
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "ZenduCode $RELEASE_TAG" \
+              --notes "ZenduCode engine builds: Linux x86_64 and aarch64, embedded web UI."
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            dist/zenducode-linux-*
