@@ -4,7 +4,6 @@ import { AIError } from "@opencode/ai/effect"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { SessionError } from "@opencode/schema/session-error"
-import { TuiEvent } from "@opencode/schema/tui-event"
 import { Clock, Duration, Effect } from "effect"
 import { Bus } from "../../bus.js"
 import { ModelRetry } from "../../model-retry.js"
@@ -37,7 +36,7 @@ export interface Decision {
 /** How long the fresh route gets to settle before the call is sent again. */
 const ROTATE_SETTLE_MS = 2_000
 
-export const policy = (sessionID: SessionSchema.ID, bus?: Bus.Interface) =>
+export const policy = (sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
     const decide = yield* ModelRetry.policy
     let rotations = 0
@@ -64,13 +63,6 @@ export const policy = (sessionID: SessionSchema.ID, bus?: Bus.Interface) =>
             }
             yield* input.hook(event)
             if (!event.decision.retry) return { retry: false as const }
-            if (bus)
-              yield* bus.publish(TuiEvent.ToastShow, {
-                title: "ZenduCode",
-                message: "route rotated · continuing",
-                variant: "info",
-                duration: 4_000,
-              })
             return decision
           }
         }
@@ -97,7 +89,7 @@ export const policy = (sessionID: SessionSchema.ID, bus?: Bus.Interface) =>
 
 export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
-    const decide = yield* policy(sessionID, bus)
+    const decide = yield* policy(sessionID)
     const wait = (input: {
       readonly decision: Decision
       readonly assistantMessageID: SessionMessage.ID
