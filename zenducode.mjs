@@ -1566,7 +1566,10 @@ async function cmdApi(argv) {
   // when the configured port was busy), then run it in this process so signals reach it.
   try {
     const st = await routerStatus();
-    if (st) process.env.ZENDU_WARP_PORT = String(routerProxyPort());
+    if (st) {
+      process.env.ZENDU_WARP_PORT = String(st.proxyPort || routerProxyPort());
+      if (st.controlPort) process.env.ZENDU_CONTROL_PORT = String(st.controlPort);
+    }
   } catch {}
   const apiPath = path.join(path.dirname(SELF), "zenducode-api.mjs");
   if (!isRegularFile(apiPath)) {
