@@ -63,19 +63,28 @@ jobs:
 
   build:
     needs: web
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
+            os: ubuntu-latest
             artifact: zenducode-linux-x64
+            bin: bin/zenducode
             asset: zenducode-linux-x64
           - target: linux-arm64
+            os: ubuntu-latest
             artifact: zenducode-linux-arm64
+            bin: bin/zenducode
             asset: zenducode-linux-arm64
           - target: windows-x64
+            os: windows-latest
             artifact: zenducode-windows-x64
+            bin: bin/zenducode.exe
             asset: zenducode-windows-x64.exe
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +113,15 @@ jobs:
           name: web-bundle
           path: packages/desktop/target/web
 
+      - name: Parse Windows installer
+        if: steps.gate.outputs.run == 'true' && matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 }
+
       - name: Install
         if: steps.gate.outputs.run == 'true'
         run: bun install --frozen-lockfile
@@ -119,39 +137,54 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         run: |
           set -eu
-          bin="packages/cli/dist/cli-${{ matrix.target }}/bin/zenducode"
-          if [ "${{ matrix.target }}" = "windows-x64" ]; then
-            bin="$bin.exe"
-          fi
-          test -f "$bin"
+          bin="packages/cli/dist/cli-${{ matrix.target }}/${{ matrix.bin }}"
           test -s "$bin"
           test -s packages/cli/.cache/bun-app-archive.bin
-          ls -l "$bin"
 
       - name: Package
         if: steps.gate.outputs.run == 'true'
         run: |
           set -eu
-          bin="packages/cli/dist/cli-${{ matrix.target }}/bin/zenducode"
-          if [ "${{ matrix.target }}" = "windows-x64" ]; then
-            bin="$bin.exe"
-          fi
-          test -f "$bin"
-          mkdir -p dist
-          cp "$bin" "dist/${{ matrix.asset }}"
-          (cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
-          ls -l dist
+          bin="packages/cli/dist/cli-${{ matrix.target }}/${{ matrix.bin }}"
+          test -s "$bin"
+          cp "$bin" "${{ matrix.asset }}"
+          node -e 'const c=require("crypto"),f=require("fs");console.log(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex")+"  "+process.argv[1])' "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          ls -l "${{ matrix.asset }}"
+
+      - name: Smoke test linux x64
+        if: steps.gate.outputs.run == 'true' && matrix.target == 'linux-x64'
+        run: ./zenducode-linux-x64 --version
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true'
         with:
           name: ${{ matrix.artifact }}
-          path: dist/*
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
           retention-days: 30
 
-  publish:
+  smoke-windows:
     needs: build
-    if: needs.build.result == 'success'
+    if: needs.build.result == 'success' && (github.event.inputs.target == '' || github.event.inputs.target == 'all' || github.event.inputs.target == 'windows-x64')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zenducode-windows-x64
+          path: dist
+
+      - name: Run the Windows build
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "no exe artifact" }
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "exe exited $LASTEXITCODE" }
+
+  publish:
+    needs: [build, smoke-windows]
+    if: needs.build.result == 'success' && (needs.smoke-windows.result == 'success' || needs.smoke-windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -172,7 +205,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --title "ZenduCode $RELEASE_TAG" \
-              --notes "ZenduCode engine builds: Windows x64, Linux x86_64 and aarch64, embedded web UI, native /jailbreak auto-prompt controls."
+              --notes "ZenduCode engine builds: Linux x86_64/aarch64 and Windows x64, embedded web UI, native /jailbreak auto-prompt controls."
           fi
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             dist/zenducode-*
