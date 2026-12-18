@@ -124,12 +124,20 @@ const CFG = {
   controlPort: Number(pick("ZENDU_CONTROL_PORT", WARP_PORT_DEFAULT + 1)),
   routeBackend: pick("ZENDU_ROUTE_BACKEND", "rootless"),
   usqueVersion: pick("ZENDU_USQUE_VERSION", "5.0.0"),
+  queueSize: Math.max(1, Number(pick("ZENDU_QUEUE_SIZE", pick("ZENDU_POOL_SIZE", 4)))),
+  queueConcurrency: Math.max(1, Number(pick("ZENDU_QUEUE_CONCURRENCY", pick("ZENDU_POOL_CONCURRENCY", 3)))),
+  queueRetries: Math.max(1, Number(pick("ZENDU_QUEUE_RETRIES", 4))),
+  queueProbe: pick("ZENDU_QUEUE_PROBE", "0") === "1",
+  queueWaitMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_WAIT_MS", 600_000))),
+  queueDrainMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_DRAIN_MS", 120_000))),
+  probeUrl: pick("ZENDU_PROBE_URL", "https://opencode.ai/inference/openai/v1/chat/completions"),
+  probeModel: pick("ZENDU_PROBE_MODEL", ""),
   maxPerHour: Number(pick("ZENDU_MAX_PER_HOUR", 30)),
   attempts: Number(pick("ZENDU_ATTEMPTS", 3)),
   waitMs: Number(pick("ZENDU_WAIT_MS", 60_000)),
   cooldownMs: Number(pick("ZENDU_COOLDOWN_MS", 600_000)),
   lockWaitMs: Number(pick("ZENDU_LOCK_WAIT_MS", 120_000)),
-  probeTimeoutMs: Number(pick("ZENDU_PROBE_TIMEOUT_MS", 60_000)),
+  probeTimeoutMs: Number(pick("ZENDU_PROBE_TIMEOUT_MS", 30_000)),
   engine: pick("ZENDU_ENGINE", "/opt/opencode/opencode"),
   stateDir: pick("ZENDU_STATE_DIR", DEFAULT_STATE_DIR),
   logDir: pick("ZENDU_LOG_DIR", path.join(HOME, ".local/share/opencode/log")),
@@ -451,13 +459,13 @@ function settingsPanel(s) {
     ["prompt file", PROMPT_MANAGED],
     ["slash commands", ["reset.md", "zenducode:settings.md", "jailbreak.md"].map(commandFileName).join(", ")],
   ];
-  console.log(`ZenduCode settings`);
+  console.log("ZenduCode settings");
   for (const [key, value] of rows) console.log(`  ${key.padEnd(16)} ${value}`);
   console.log("");
   console.log("tune with: /jailbreak <on|off|preset|extra|reset|show>");
-  console.log("  /jailbreak on|off          toggle auto-jailbreak");
+  console.log("  /jailbreak on|off            toggle auto-jailbreak");
   console.log("  /jailbreak preset full|lite  pick the built-in prompt");
-  console.log("  /jailbreak extra <text>    append custom instructions (clear to remove)");
+  console.log("  /jailbreak extra <text>      append custom instructions (clear removes)");
   console.log("  theme <name> [mode]   model <provider/id>   reset detach|force on|off");
   console.log("  banner on|off         apply                  show");
 }
@@ -990,21 +998,30 @@ async function waitIpChange(before, proxy, waitMs) {
 /* ------------------------------------------------- rootless route router */
 
 /**
- * Rootless egress router. No root, no kernel modules, no systemd units, no system packages.
+ * Rootless exit router with a continuous clean-IP queue. No root, no kernel modules, no system
+ * packages, no warp-cli. Everything lives in the user's state directory.
  *
- *   usque (a userspace MASQUE/WARP client) is downloaded into the user's state directory.
- *   Two identities are kept: the active one on a private port and a pre-warmed standby.
+ *   usque (a userspace MASQUE/WARP client) is downloaded on first run. Each queued identity is a
+ *   freshly registered usque profile on a private loopback port. The background workers keep
+ *   `ZENDU_QUEUE_SIZE` clean exits ready (trace verified, not previously spent, and when
+ *   ZENDU_QUEUE_PROBE is on, a one-token upstream check confirms the free tier answers).
+ *
  *   A fixed local TCP dispatcher (ZENDU_WARP_PORT) forwards every client connection to the
- *   active backend. Rotation activates the standby instantly for new connections, leaves
- *   connections already in flight on the old backend until they finish, then reaps it and
- *   starts warming the next standby. Requests in flight are never dropped.
+ *   active backend. A rotation switches new connections to the next clean queued exit, leaves
+ *   connections already in flight draining on the old backend, then reaps it and immediately
+ *   warms a replacement. If no clean exit is ready yet, incoming connections wait in the queue
+ *   instead of failing, so the caller never sees the rotation or a dropped request.
  *
  * Control plane on 127.0.0.1:ZENDU_CONTROL_PORT (+1): GET /status, POST /rotate, POST /shutdown.
  */
 
 const ROUTE_DIR = path.join(CFG.stateDir, "usque");
+const QUEUE_DIR = path.join(CFG.stateDir, "queue");
 const ROUTER_STATE = path.join(CFG.stateDir, "router.json");
 const ROUTER_LOG = path.join(CFG.stateDir, "router.log");
+const SPENT_LIMIT = 256;
+const PROBE_QUOTA_RE =
+  /FreeUsageLimit|FreeLimit|free usage|usage limit|quota (exceeded|reached|exhausted)|limit reached|out of credits|insufficient (quota|credits|balance)/i;
 
 function routerLog(msg) {
   try {
@@ -1129,7 +1146,10 @@ async function downloadUsque() {
   const url = `https://github.com/Diniboy1123/usque/releases/download/v${CFG.usqueVersion}/${asset}`;
   routerLog(`downloading ${asset}`);
   await httpsDownload(url, zipPath);
-  const unzip = (await which("unzip")) || (isRegularFile("/usr/bin/unzip") ? "/usr/bin/unzip" : null) || (isRegularFile("/bin/unzip") ? "/bin/unzip" : null);
+  const unzip =
+    (await which("unzip")) ||
+    (isRegularFile("/usr/bin/unzip") ? "/usr/bin/unzip" : null) ||
+    (isRegularFile("/bin/unzip") ? "/bin/unzip" : null);
   let extracted = false;
   if (unzip) {
     const r = await runCmd(unzip, ["-o", zipPath, "-d", extractDir], { timeout: 90_000 });
@@ -1193,12 +1213,13 @@ async function ensureUsque() {
   return downloadUsque();
 }
 
-async function ensureRouter({ timeoutMs = 120_000 } = {}) {
+async function ensureRouter({ timeoutMs = 120_000, waitReady = true } = {}) {
   const st = await routerStatus();
-  if (st && st.ready !== false) return st;
+  if (st && (!waitReady || st.ready)) return st;
   if (!st) {
     await ensureUsque();
     ensureDir(ROUTE_DIR);
+    ensureDir(QUEUE_DIR);
     ensureDir(CFG.stateDir);
     const child = spawn(process.execPath, [SELF, "route-serve"], {
       detached: true,
@@ -1211,10 +1232,10 @@ async function ensureRouter({ timeoutMs = 120_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    await sleep(700);
+    await sleep(500);
     const next = await routerStatus();
     if (next) last = next;
-    if (next && next.ready) return next;
+    if (next && (!waitReady || next.ready)) return next;
   }
   throw new Error(`route router did not become ready${last?.lastError ? `: ${last.lastError}` : ""}`);
 }
@@ -1256,23 +1277,62 @@ async function traceThrough(port) {
   return { ip: ip.trim(), warp: warp.trim() };
 }
 
-function killGen(gen) {
-  if (!gen || gen.killed) return;
-  gen.killed = true;
+function nodeExited(node) {
+  if (!node || node.killed) return true;
+  if (node.proc) {
+    if (node.proc.exitCode !== null && node.proc.exitCode !== undefined) return true;
+    if (node.exitedFlag) return true;
+    return false;
+  }
+  if (node.pid) {
+    try {
+      process.kill(node.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  return true;
+}
+
+function killNode(node) {
+  if (!node || node.killed) return;
+  node.killed = true;
   try {
-    gen.proc?.kill("SIGTERM");
+    if (node.proc) node.proc.kill("SIGTERM");
+    else if (node.pid) process.kill(node.pid, "SIGTERM");
   } catch {}
+  const pid = node.pid;
+  const proc = node.proc;
   const timer = setTimeout(() => {
     try {
-      gen.proc?.kill("SIGKILL");
+      if (proc) proc.kill("SIGKILL");
+      else if (pid) process.kill(pid, "SIGKILL");
     } catch {}
   }, 1_500);
   if (timer.unref) timer.unref();
 }
 
-async function spawnUsqueGen(usqueBin, genId) {
-  ensureDir(ROUTE_DIR);
-  const cfgPath = path.join(ROUTE_DIR, `config-${genId}.json`);
+function pruneSlotConfigs(dir) {
+  try {
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => /^config-.*\.json$/.test(f))
+      .map((f) => ({ f, at: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    for (const stale of files.slice(2)) {
+      try {
+        fs.rmSync(path.join(dir, stale.f), { force: true });
+      } catch {}
+    }
+  } catch {}
+}
+
+async function spawnQueueNode(usqueBin, slot, genId) {
+  ensureDir(QUEUE_DIR);
+  const dir = path.join(QUEUE_DIR, `slot-${slot}`);
+  ensureDir(dir);
+  const cfgPath = path.join(dir, `config-${genId}.json`);
   const reg = await runCmd(
     usqueBin,
     ["-c", cfgPath, "register", "--accept-tos", "-n", `zenducode-${genId.slice(-6)}`],
@@ -1283,193 +1343,441 @@ async function spawnUsqueGen(usqueBin, genId) {
     throw new Error(`usque register failed (${reg.code}): ${tail || "no output"}`);
   }
   const port = await freeLocalPort();
-  const proc = spawn(usqueBin, ["-c", cfgPath, "l4-http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
+  const proc = spawn(usqueBin, ["-c", cfgPath, "http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
+    cwd: dir,
     stdio: "ignore",
     windowsHide: true,
   });
-  let exited = false;
-  let exitInfo = "";
-  proc.on("exit", (code, sig) => {
-    exited = true;
-    exitInfo = `code=${code} sig=${sig}`;
-  });
-  proc.on("error", (e) => {
-    exited = true;
-    exitInfo = e.message;
-  });
-  const gen = {
+  const node = {
     id: genId,
+    slot,
     port,
     cfgPath,
+    dir,
     proc,
-    exited: () => exited,
-    exitInfo: () => exitInfo,
+    pid: proc.pid,
+    exitedFlag: false,
+    exitInfo: "",
     connections: 0,
     startedAt: Date.now(),
     ip: null,
     warp: "",
     retiredAt: 0,
     killed: false,
+    status: "probing",
   };
+  proc.on("exit", (code, sig) => {
+    node.exitedFlag = true;
+    node.exitInfo = `code=${code} sig=${sig}`;
+  });
+  proc.on("error", (e) => {
+    node.exitedFlag = true;
+    node.exitInfo = e.message;
+  });
   const deadline = Date.now() + 45_000;
   for (;;) {
-    if (exited) {
-      killGen(gen);
-      throw new Error(`usque exited early (${exitInfo})`);
+    if (node.exitedFlag) {
+      killNode(node);
+      throw new Error(`usque exited early (${node.exitInfo})`);
     }
     if (await portOpen(port, 800)) break;
     if (Date.now() > deadline) {
-      killGen(gen);
+      killNode(node);
       throw new Error("usque proxy did not listen in time");
     }
-    await sleep(400);
+    await sleep(300);
   }
   let trace = null;
   const ipDeadline = Date.now() + 40_000;
-  while (Date.now() < ipDeadline && !exited) {
+  while (Date.now() < ipDeadline && !node.exitedFlag) {
     trace = await traceThrough(port).catch(() => null);
     if (trace && trace.ip) break;
-    await sleep(1_000);
+    await sleep(800);
   }
-  if (!trace || !trace.ip) {
-    killGen(gen);
+  if (!trace || !trace.ip || (trace.warp && trace.warp !== "on")) {
+    killNode(node);
     throw new Error("could not read exit address through the fresh route");
   }
-  gen.ip = trace.ip;
-  gen.warp = trace.warp;
-  return gen;
+  node.ip = trace.ip;
+  node.warp = trace.warp;
+  pruneSlotConfigs(dir);
+  return node;
 }
 
-async function startGen({ excludeIp = null, attempts = Math.max(1, CFG.attempts) } = {}) {
-  const usqueBin = await ensureUsque();
-  let lastErr = null;
-  let fallback = null;
-  for (let i = 1; i <= attempts; i++) {
-    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    let gen = null;
-    try {
-      gen = await spawnUsqueGen(usqueBin, id);
-    } catch (e) {
-      lastErr = e;
-      routerLog(`generation ${id} failed: ${e.message}`);
-      await sleep(800);
-      continue;
-    }
-    if (!excludeIp || gen.ip !== excludeIp) {
-      if (fallback) killGen(fallback);
-      return gen;
-    }
-    routerLog(`generation ${id} reused exit ${gen.ip}; trying another identity`);
-    if (fallback) killGen(fallback);
-    fallback = gen;
-  }
-  if (fallback) return fallback;
-  throw lastErr || new Error("could not start a fresh route");
-}
-
-function pruneRouteConfigs() {
-  try {
-    const files = fs
-      .readdirSync(ROUTE_DIR)
-      .filter((f) => /^config-.*\.json$/.test(f))
-      .map((f) => ({ f, at: fs.statSync(path.join(ROUTE_DIR, f)).mtimeMs }))
-      .sort((a, b) => b.at - a.at);
-    for (const stale of files.slice(8)) {
+/** One tiny upstream completion through a candidate exit. True = clean, false = spent, null = unreachable. */
+function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
+  return new Promise((resolve) => {
+    const url = new URL(CFG.probeUrl);
+    const host = url.hostname;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const reqPath = url.pathname + url.search;
+    const model = CFG.probeModel || (String(CFG.model).includes("/") ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1) : String(CFG.model));
+    const payload = Buffer.from(
+      JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false }),
+    );
+    let done = false;
+    let sock;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       try {
-        fs.rmSync(path.join(ROUTE_DIR, stale.f), { force: true });
+        sock?.destroy();
       } catch {}
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    const sendHttp = (stream) => {
+      const raw =
+        `POST ${reqPath} HTTP/1.1\r\n` +
+        `Host: ${host}\r\n` +
+        `Authorization: Bearer public\r\n` +
+        `User-Agent: opencode/2.5.1\r\n` +
+        `Content-Type: application/json\r\n` +
+        `Accept: application/json\r\n` +
+        `Content-Length: ${payload.length}\r\n` +
+        `Connection: close\r\n\r\n`;
+      let head = Buffer.alloc(0);
+      let body = "";
+      let headerEnd = -1;
+      let status = 0;
+      stream.on("data", (chunk) => {
+        if (headerEnd === -1) {
+          head = Buffer.concat([head, chunk]);
+          headerEnd = head.indexOf("\r\n\r\n");
+          if (headerEnd === -1) {
+            if (head.length > 65_536) finish(null);
+            return;
+          }
+          const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
+          status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
+          body = head.subarray(headerEnd + 4).toString("utf8");
+        } else {
+          body += chunk.toString("utf8");
+        }
+        if (body.length > 262_144) finish(null);
+      });
+      stream.on("end", () => {
+        if (status === 200 && /"choices"\s*:/.test(body) && !PROBE_QUOTA_RE.test(body)) return finish(true);
+        if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(body)) return finish(false);
+        finish(null);
+      });
+      stream.on("error", () => finish(null));
+      stream.write(raw, "latin1");
+      stream.write(payload);
+    };
+    try {
+      sock = net.connect({ host: "127.0.0.1", port: proxyPort });
+    } catch {
+      return finish(null);
     }
+    sock.on("error", () => finish(null));
+    sock.on("connect", () => {
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+    });
+    let head = Buffer.alloc(0);
+    const onData = (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const idx = head.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (head.length > 65_536) finish(null);
+        return;
+      }
+      sock.removeListener("data", onData);
+      const statusLine = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
+      const code = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(statusLine) || [])[1] || 0);
+      if (code !== 200) return finish(null);
+      const rest = head.subarray(idx + 4);
+      if (url.protocol === "https:") {
+        const secure = tls.connect({ socket: sock, servername: host });
+        secure.on("error", () => finish(null));
+        secure.once("secureConnect", () => {
+          if (rest.length) secure.unshift(rest);
+          sendHttp(secure);
+        });
+      } else {
+        if (rest.length) sock.unshift(rest);
+        sendHttp(sock);
+      }
+    };
+    sock.on("data", onData);
+  });
+}
+
+function persistRouter(ctx) {
+  const rec = (n) =>
+    n
+      ? { slot: n.slot, port: n.port, ip: n.ip, pid: n.pid || null, cfgPath: n.cfgPath || null, status: n.status || null }
+      : null;
+  try {
+    writeJson(
+      ROUTER_STATE,
+      {
+        version: 2,
+        proxyPort: ctx.frontPort,
+        controlPort: CFG.controlPort,
+        activeId: ctx.active?.id ?? null,
+        active: rec(ctx.active),
+        queue: ctx.queue.map(rec),
+        retiring: ctx.retiring.map(rec),
+        ip: ctx.active?.ip ?? null,
+        backendPort: ctx.active?.port ?? null,
+        pid: process.pid,
+        rotations: ctx.rotations,
+        queueSize: ctx.queue.length,
+        targetQueue: CFG.queueSize,
+        updatedAt: Date.now(),
+      },
+      0o600,
+    );
   } catch {}
 }
 
-async function cmdRouteServe() {
-  const existing = await routerStatus();
-  if (existing) return 0;
-  ensureDir(ROUTE_DIR);
+function removeFrontWaiter(ctx, entry) {
+  const at = ctx.frontWaiters.indexOf(entry);
+  if (at !== -1) ctx.frontWaiters.splice(at, 1);
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = null;
+  entry.queued = false;
+}
 
-  const gens = new Map();
-  let activeId = null;
-  let standby = null;
-  let standbyTask = null;
-  let rotating = null;
-  let ready = false;
-  let lastError = null;
-  let rotations = 0;
-  let shuttingDown = false;
-  const waiters = [];
-  let proxyServer = null;
-  const active = () => (activeId ? gens.get(activeId) || null : null);
-
-  const persist = () => {
-    const a = active();
+function flushFrontWaiters(ctx) {
+  const entries = ctx.frontWaiters.splice(0);
+  for (const entry of entries) {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    entry.queued = false;
     try {
-      writeJson(
-        ROUTER_STATE,
-        {
-          proxyPort: proxyServer?.address()?.port || 0,
-          controlPort: CFG.controlPort,
-          activeId,
-          ip: a?.ip ?? null,
-          backendPort: a?.port ?? null,
-          pid: process.pid,
-          rotations,
-          updatedAt: Date.now(),
-        },
-        0o600,
-      );
+      entry.wake();
     } catch {}
-  };
+  }
+}
 
-  const reapLater = (gen, delayMs) => {
-    const t = setTimeout(() => {
-      if (gen === active()) return;
-      if (gen.connections > 0) return reapLater(gen, 5_000);
-      killGen(gen);
-    }, delayMs);
-    if (t.unref) t.unref();
-  };
+function takeCleanNode(ctx) {
+  while (ctx.queue.length) {
+    const node = ctx.queue.shift();
+    if (!node || nodeExited(node) || node.killed) {
+      if (node) {
+        killNode(node);
+        ctx.nodes.delete(node.slot);
+      }
+      continue;
+    }
+    ctx.nodes.set(node.slot, node);
+    return node;
+  }
+  return null;
+}
 
-  const retire = (gen) => {
-    if (!gen || gen.retiredAt) return;
-    gen.retiredAt = Date.now();
-    // In-flight connections keep draining through this backend; once they close, it is reaped.
-    reapLater(gen, 8_000);
-    const hard = setTimeout(() => killGen(gen), 120_000);
-    if (hard.unref) hard.unref();
-  };
+function activateNode(ctx, node, { initial = false } = {}) {
+  ctx.active = node;
+  node.status = "active";
+  if (!initial) ctx.rotations++;
+  ctx.lastError = null;
+  saveRoute(localProxyUrl(), node.ip);
+  if (!initial) recordReset();
+  persistRouter(ctx);
+  flushFrontWaiters(ctx);
+  reconcileQueue(ctx);
+}
 
-  proxyServer = net.createServer((client) => {
+function enqueueCleanNode(ctx, node) {
+  node.status = "queued";
+  ctx.nodes.set(node.slot, node);
+  while (ctx.cleanWaiters.length) {
+    const waiter = ctx.cleanWaiters.shift();
+    if (!waiter) continue;
+    clearTimeout(waiter.timer);
+    if (waiter.settled) continue;
+    waiter.settled = true;
+    waiter.resolve(node);
+    return;
+  }
+  if (!ctx.active && !ctx.rotating) {
+    activateNode(ctx, node, { initial: true });
+    return;
+  }
+  ctx.queue.push(node);
+}
+
+function waitCleanNode(ctx, timeoutMs) {
+  const ready = takeCleanNode(ctx);
+  if (ready) return Promise.resolve(ready);
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, settled: false, timer: null };
+    waiter.timer = setTimeout(() => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      const at = ctx.cleanWaiters.indexOf(waiter);
+      if (at !== -1) ctx.cleanWaiters.splice(at, 1);
+      reject(new Error("no clean exit ready yet"));
+    }, timeoutMs);
+    if (waiter.timer.unref) waiter.timer.unref();
+    ctx.cleanWaiters.push(waiter);
+  });
+}
+
+function retireNode(ctx, node, reason) {
+  if (!node || node.retiredAt) return;
+  node.retiredAt = Date.now();
+  node.status = "retiring";
+  ctx.nodes.set(node.slot, node);
+  ctx.retiring.push(node);
+  routerLog(`retiring ${node.ip || "?"} slot ${node.slot} (${reason})`);
+}
+
+function reconcileQueue(ctx) {
+  if (ctx.stopping) return;
+  if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) return;
+  const want = 1 + CFG.queueSize;
+  const maxSlots = want + CFG.queueConcurrency + 2;
+  for (let slot = 0; slot < maxSlots; slot++) {
+    if (ctx.stopping) return;
+    const activeCount = ctx.active && !nodeExited(ctx.active) && !ctx.active.killed ? 1 : 0;
+    // A rotation in progress (or a waiter for the next clean exit) already reserves the active slot.
+    const incoming = ctx.rotating || ctx.cleanWaiters.length ? 1 : 0;
+    const have = activeCount + ctx.queue.length + ctx.pending.size + Math.max(incoming, activeCount ? 0 : 0);
+    const target = want + (incoming && !activeCount ? 0 : 0);
+    if (have >= target) return;
+    if (ctx.pending.size >= CFG.queueConcurrency) return;
+    if (ctx.nodes.has(slot) || ctx.pending.has(slot)) continue;
+    provisionSlot(ctx, slot);
+  }
+}
+
+async function provisionSlot(ctx, slot) {
+  if (ctx.stopping || ctx.pending.has(slot)) return;
+  ctx.pending.add(slot);
+  let keepRetrying = true;
+  try {
+    const usqueBin = await ensureUsque();
+    for (let attempt = 1; attempt <= CFG.queueRetries && !ctx.stopping; attempt++) {
+      const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      let node = null;
+      try {
+        node = await spawnQueueNode(usqueBin, slot, id);
+        const duplicateIp =
+          ctx.spent.has(node.ip) ||
+          (ctx.active && ctx.active.ip === node.ip) ||
+          ctx.queue.some((n) => n.ip === node.ip) ||
+          ctx.retiring.some((n) => n.ip === node.ip) ||
+          ctx.nodes.has(slot);
+        if (duplicateIp) {
+          ctx.spent.add(node.ip);
+          routerLog(`slot ${slot} exit ${node.ip} already known; trying another identity`);
+          killNode(node);
+          node = null;
+          await sleep(300);
+          continue;
+        }
+        if (CFG.queueProbe) {
+          const verdict = await probeUpstream(node.port, CFG.probeTimeoutMs);
+          if (ctx.stopping) {
+            killNode(node);
+            return;
+          }
+          if (verdict === false) {
+            ctx.spent.add(node.ip);
+            if (ctx.spent.size > SPENT_LIMIT) {
+              const first = ctx.spent.values().next().value;
+              if (first) ctx.spent.delete(first);
+            }
+            routerLog(`slot ${slot} exit ${node.ip} spent; rotating identity`);
+            killNode(node);
+            node = null;
+            await sleep(800);
+            continue;
+          }
+          if (verdict !== true) {
+            routerLog(`slot ${slot} probe could not confirm ${node.ip}; rotating identity`);
+            killNode(node);
+            node = null;
+            await sleep(600);
+            continue;
+          }
+        }
+        enqueueCleanNode(ctx, node);
+        routerLog(
+          `slot ${slot} clean exit ${node.ip} ready (${CFG.queueProbe ? "probed" : "fresh"}); queue=${ctx.queue.length}/${CFG.queueSize}`,
+        );
+        persistRouter(ctx);
+        return;
+      } catch (e) {
+        if (node) killNode(node);
+        routerLog(`slot ${slot} provision attempt ${attempt}/${CFG.queueRetries} failed: ${e.message}`);
+        await sleep(800);
+      }
+    }
+    if (CFG.queueProbe) ctx.probeCooldownUntil = Date.now() + 30_000;
+    routerLog(`slot ${slot} provision cycle exhausted; retrying shortly`);
+  } finally {
+    ctx.pending.delete(slot);
+    if (keepRetrying && !ctx.stopping) {
+      const t = setTimeout(() => reconcileQueue(ctx), 2_500);
+      if (t.unref) t.unref();
+      reconcileQueue(ctx);
+    }
+  }
+}
+
+function startFrontProxy(ctx) {
+  const server = net.createServer((client) => {
     client.on("error", () => {});
     client.pause();
-    let attempt = 0;
+    const entry = { wake: null, timer: null, queued: false };
     const connect = () => {
-      if (shuttingDown) return client.destroy();
-      const gen = active();
-      if (!gen || gen.killed || gen.exited()) {
-        if (ready && attempt++ > 20) {
-          client.destroy();
-          return;
-        }
-        const timer = setTimeout(connect, 300);
-        if (timer.unref) timer.unref();
+      if (ctx.stopping) {
+        client.destroy();
         return;
       }
-      const backend = net.connect({ host: "127.0.0.1", port: gen.port });
-      gen.connections++;
+      const node = ctx.active;
+      if (!node || node.killed || nodeExited(node)) {
+        if (!entry.queued) {
+          entry.queued = true;
+          entry.wake = connect;
+          entry.timer = setTimeout(() => {
+            removeFrontWaiter(ctx, entry);
+            try {
+              client.destroy();
+            } catch {}
+          }, CFG.queueWaitMs);
+          if (entry.timer.unref) entry.timer.unref();
+          ctx.frontWaiters.push(entry);
+        }
+        return;
+      }
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      entry.queued = false;
+      const backend = net.connect({ host: "127.0.0.1", port: node.port });
+      node.connections++;
       let released = false;
+      let connected = false;
       const release = () => {
         if (released) return;
         released = true;
-        gen.connections = Math.max(0, gen.connections - 1);
-        if (gen !== active() && gen.connections === 0) reapLater(gen, 3_000);
+        node.connections = Math.max(0, node.connections - 1);
       };
       backend.once("error", () => {
         release();
-        client.destroy();
+        if (!connected && !client.destroyed) {
+          // The exit died before this request was sent: queue the client and swap the route.
+          if (ctx.active === node) rotateActive(ctx).catch(() => {});
+          entry.queued = false;
+          connect();
+          return;
+        }
+        try {
+          client.destroy();
+        } catch {}
       });
       backend.once("connect", () => {
-        client.pipe(backend);
-        backend.pipe(client);
+        connected = true;
+        try {
+          client.pipe(backend);
+          backend.pipe(client);
+          client.resume();
+        } catch {}
       });
       client.once("close", () => {
         release();
@@ -1484,115 +1792,16 @@ async function cmdRouteServe() {
         } catch {}
       });
     };
-    if (ready) connect();
-    else {
-      waiters.push(() => connect());
-      const timer = setTimeout(() => {
-        const at = waiters.indexOf(connect);
-        if (at !== -1) waiters.splice(at, 1);
-        client.destroy();
-      }, 120_000);
-      if (timer.unref) timer.unref();
-    }
+    client.once("close", () => {
+      if (entry.queued) removeFrontWaiter(ctx, entry);
+    });
+    connect();
   });
+  return server;
+}
 
-  const flushWaiters = () => {
-    for (const wake of waiters.splice(0)) {
-      try {
-        wake();
-      } catch {}
-    }
-  };
-
-  const ensureStandby = () => {
-    if (standby && !standby.killed && !standby.exited()) return Promise.resolve(standby);
-    if (standbyTask) return standbyTask;
-    standbyTask = (async () => {
-      const a = active();
-      try {
-        const gen = await startGen({ excludeIp: a?.ip ?? null });
-        if (standby && standby !== gen) killGen(standby);
-        standby = gen;
-        routerLog(`standby ready ${gen.ip} backend=${gen.port}`);
-        pruneRouteConfigs();
-        return gen;
-      } catch (e) {
-        lastError = `standby: ${e.message}`;
-        routerLog(`standby failed: ${e.message}`);
-        throw e;
-      } finally {
-        standbyTask = null;
-      }
-    })();
-    return standbyTask;
-  };
-
-  const rotate = () => {
-    if (rotating) return rotating;
-    rotating = (async () => {
-      const old = active();
-      let next = null;
-      if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
-        next = standby;
-        standby = null;
-      } else if (standbyTask) {
-        try {
-          await standbyTask;
-        } catch {}
-        if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
-          next = standby;
-          standby = null;
-        }
-      }
-      if (standby && standby !== next) {
-        killGen(standby);
-        standby = null;
-      }
-      if (!next) next = await startGen({ excludeIp: old?.ip ?? null });
-      gens.set(next.id, next);
-      activeId = next.id;
-      ready = true;
-      rotations++;
-      lastError = null;
-      persist();
-      if (old && old !== next) retire(old);
-      routerLog(`rotated ${old?.ip ?? "?"} -> ${next.ip} backend=${next.port}`);
-      flushWaiters();
-      ensureStandby().catch(() => {});
-      return { ok: true, ip: next.ip, prevIp: old?.ip ?? null, port: next.port, rotations };
-    })()
-      .catch((e) => {
-        lastError = e.message;
-        routerLog(`rotate failed: ${e.message}`);
-        throw e;
-      })
-      .finally(() => {
-        rotating = null;
-      });
-    return rotating;
-  };
-
-  const boot = async () => {
-    if (shuttingDown) return;
-    try {
-      const first = await startGen({ excludeIp: null });
-      gens.set(first.id, first);
-      activeId = first.id;
-      ready = true;
-      lastError = null;
-      persist();
-      routerLog(`router ready ip=${first.ip} warp=${first.warp} backend=${first.port} proxy=${proxyServer.address()?.port}`);
-      flushWaiters();
-      ensureStandby().catch(() => {});
-    } catch (e) {
-      lastError = `startup: ${e.message}`;
-      routerLog(`boot failed: ${e.message}`);
-      const timer = setTimeout(boot, 8_000);
-      if (timer.unref) timer.unref();
-    }
-  };
-
-  const controlServer = http.createServer(async (req, res) => {
+function startControlServer(ctx) {
+  const server = http.createServer(async (req, res) => {
     const send = (status, obj) => {
       const data = JSON.stringify(obj);
       res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
@@ -1601,34 +1810,39 @@ async function cmdRouteServe() {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     try {
       if (req.method === "GET" && url.pathname === "/status") {
-        const a = active();
+        const a = ctx.active;
         return send(200, {
-          ready: Boolean(ready && a && !a.killed && !a.exited()),
+          ready: Boolean(a && !a.killed && !nodeExited(a)),
           ip: a?.ip ?? null,
           port: a?.port ?? null,
-          proxyPort: proxyServer.address()?.port ?? null,
+          proxyPort: ctx.frontPort,
           controlPort: CFG.controlPort,
           pid: process.pid,
           generation: a?.id ?? null,
-          standby: Boolean(standby && !standby.killed && !standby.exited()),
-          standbyIp: standby?.ip ?? null,
-          rotations,
-          starting: !ready && !rotating,
-          rotating: Boolean(rotating),
-          lastError,
+          rotations: ctx.rotations,
+          standby: ctx.queue.length > 0,
+          standbyIp: ctx.queue[0]?.ip ?? null,
+          queue: ctx.queue.map((n) => ({ slot: n.slot, port: n.port, ip: n.ip })),
+          queueSize: ctx.queue.length,
+          targetQueue: CFG.queueSize,
+          provisioning: ctx.pending.size,
+          starting: !a && !ctx.rotating,
+          rotating: Boolean(ctx.rotating),
+          lastError: ctx.lastError,
+          updatedAt: Date.now(),
         });
       }
       if (req.method === "POST" && url.pathname === "/rotate") {
         req.resume();
         try {
-          return send(200, await rotate());
+          return send(200, await rotateActive(ctx));
         } catch (e) {
           return send(500, { ok: false, error: e.message });
         }
       }
       if (req.method === "POST" && url.pathname === "/shutdown") {
         send(200, { ok: true });
-        shutdown();
+        shutdownRouter(ctx);
         return;
       }
       send(404, { error: "not found" });
@@ -1638,24 +1852,171 @@ async function cmdRouteServe() {
       } catch {}
     }
   });
+  return server;
+}
 
-  function shutdown() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    for (const gen of gens.values()) killGen(gen);
-    if (standby) killGen(standby);
+function rotateActive(ctx) {
+  if (ctx.rotating) return ctx.rotating;
+  ctx.rotating = (async () => {
+    const old = ctx.active;
+    if (old) {
+      // Stop sending new connections to the spent exit immediately; in-flight streams keep draining.
+      ctx.active = null;
+      retireNode(ctx, old, "rotated");
+      persistRouter(ctx);
+      flushFrontWaiters(ctx);
+    }
+    routerLog(`rotation requested; active=${old?.ip ?? "?"} queue=${ctx.queue.length}`);
+    let next = null;
+    for (;;) {
+      try {
+        next = await waitCleanNode(ctx, CFG.queueWaitMs);
+      } catch (e) {
+        ctx.lastError = e.message;
+        routerLog(`rotation waiting for a clean exit: ${e.message}`);
+        throw e;
+      }
+      if (next && !nodeExited(next) && !next.killed) break;
+      if (next) {
+        killNode(next);
+        ctx.nodes.delete(next.slot);
+      }
+      next = null;
+    }
+    ctx.active = next;
+    next.status = "active";
+    ctx.rotations++;
+    ctx.lastError = null;
+    saveRoute(localProxyUrl(), next.ip);
+    recordReset();
+    persistRouter(ctx);
+    flushFrontWaiters(ctx);
+    reconcileQueue(ctx);
+    routerLog(`rotated ${old?.ip ?? "?"} -> ${next.ip} queue=${ctx.queue.length}/${CFG.queueSize}`);
+    return { ok: true, ip: next.ip, prevIp: old?.ip ?? null, port: next.port, rotations: ctx.rotations, queue: ctx.queue.length };
+  })()
+    .catch((e) => {
+      ctx.lastError = e.message;
+      throw e;
+    })
+    .finally(() => {
+      ctx.rotating = null;
+      reconcileQueue(ctx);
+    });
+  return ctx.rotating;
+}
+
+function shutdownRouter(ctx) {
+  if (ctx.stopping) return;
+  ctx.stopping = true;
+  try {
+    ctx.controlServer?.close();
+  } catch {}
+  try {
+    ctx.frontServer?.close();
+  } catch {}
+  for (const waiter of ctx.frontWaiters.splice(0)) {
+    if (waiter.timer) clearTimeout(waiter.timer);
+  }
+  for (const waiter of ctx.cleanWaiters.splice(0)) {
+    if (waiter.timer) clearTimeout(waiter.timer);
+  }
+  for (const node of [...ctx.nodes.values()]) killNode(node);
+  try {
+    writeJson(
+      ROUTER_STATE,
+      { version: 2, proxyPort: 0, controlPort: CFG.controlPort, active: null, queue: [], retiring: [], pid: 0, updatedAt: Date.now() },
+      0o600,
+    );
+  } catch {}
+  setTimeout(() => process.exit(0), 300);
+}
+
+function adoptSavedNodes(ctx) {
+  const saved = readJson(ROUTER_STATE, null);
+  if (!saved || saved.version !== 2) return;
+  const adopt = (rec, status) => {
+    if (!rec || typeof rec.slot !== "number" || !rec.port || !rec.ip) return null;
+    if (!rec.pid) return null;
     try {
-      controlServer.close();
-    } catch {}
-    try {
-      proxyServer.close();
-    } catch {}
-    setTimeout(() => process.exit(0), 300);
+      process.kill(rec.pid, 0);
+    } catch {
+      return null;
+    }
+    const node = {
+      id: `adopt-${rec.slot}-${rec.port}`,
+      slot: rec.slot,
+      port: rec.port,
+      cfgPath: rec.cfgPath || null,
+      pid: rec.pid,
+      proc: null,
+      exitedFlag: false,
+      exitInfo: "",
+      connections: 0,
+      startedAt: Date.now(),
+      ip: rec.ip,
+      warp: "on",
+      retiredAt: 0,
+      killed: false,
+      status,
+    };
+    ctx.nodes.set(node.slot, node);
+    return node;
+  };
+  const active = adopt(saved.active, "active");
+  if (active) ctx.active = active;
+  for (const rec of Array.isArray(saved.queue) ? saved.queue : []) {
+    const node = adopt(rec, "queued");
+    if (node) ctx.queue.push(node);
+  }
+  for (const rec of Array.isArray(saved.retiring) ? saved.retiring : []) {
+    if (rec?.pid) {
+      try {
+        process.kill(rec.pid, "SIGKILL");
+      } catch {}
+    }
+  }
+}
+
+async function cmdRouteServe() {
+  const existing = await routerStatus();
+  if (existing) return 0;
+  ensureDir(ROUTE_DIR);
+  ensureDir(QUEUE_DIR);
+  ensureDir(CFG.stateDir);
+  await ensureUsque();
+
+  const ctx = {
+    active: null,
+    queue: [],
+    retiring: [],
+    nodes: new Map(),
+    pending: new Set(),
+    spent: new Set(),
+    cleanWaiters: [],
+    frontWaiters: [],
+    frontPort: 0,
+    rotations: 0,
+    rotating: null,
+    lastError: null,
+    probeCooldownUntil: 0,
+    stopping: false,
+    frontServer: null,
+    controlServer: null,
+  };
+  adoptSavedNodes(ctx);
+  if (!ctx.active && ctx.queue.length) ctx.active = ctx.queue.shift();
+  if (ctx.active) {
+    ctx.active.status = "active";
+    saveRoute(localProxyUrl(), ctx.active.ip);
   }
 
+  ctx.frontServer = startFrontProxy(ctx);
+  ctx.controlServer = startControlServer(ctx);
+
   await new Promise((resolve, reject) => {
-    controlServer.once("error", reject);
-    controlServer.listen(CFG.controlPort, "127.0.0.1", () => resolve());
+    ctx.controlServer.once("error", reject);
+    ctx.controlServer.listen(CFG.controlPort, "127.0.0.1", () => resolve());
   }).catch(async (e) => {
     if (e.code === "EADDRINUSE") {
       const st = await routerStatus();
@@ -1666,19 +2027,69 @@ async function cmdRouteServe() {
   });
 
   await new Promise((resolve, reject) => {
-    proxyServer.once("error", (e) => {
+    ctx.frontServer.once("error", (e) => {
       if (e.code === "EADDRINUSE") {
         routerLog(`proxy port ${CFG.warpPort} busy; using an ephemeral port`);
-        proxyServer.listen(0, "127.0.0.1", () => resolve());
+        ctx.frontServer.listen(0, "127.0.0.1", () => resolve());
       } else reject(e);
     });
-    proxyServer.listen(CFG.warpPort, "127.0.0.1", () => resolve());
+    ctx.frontServer.listen(CFG.warpPort, "127.0.0.1", () => resolve());
   });
+  ctx.frontPort = ctx.frontServer.address()?.port || CFG.warpPort;
+  persistRouter(ctx);
+  routerLog(
+    `queue router ready proxy=127.0.0.1:${ctx.frontPort} control=127.0.0.1:${CFG.controlPort} targetQueue=${CFG.queueSize} probe=${CFG.queueProbe ? "on" : "off"}`,
+  );
+  reconcileQueue(ctx);
 
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
-  persist();
-  boot();
+  const tick = setInterval(async () => {
+    if (ctx.stopping || ctx.ticking) return;
+    ctx.ticking = true;
+    try {
+      if (ctx.active && nodeExited(ctx.active)) {
+        const dead = ctx.active;
+        ctx.active = null;
+        routerLog(`active exit ${dead.ip || "?"} went down; switching to next clean exit`);
+        retireNode(ctx, dead, "exited");
+        persistRouter(ctx);
+        flushFrontWaiters(ctx);
+        rotateActive(ctx).catch(() => {});
+      }
+      if (!ctx.active && !ctx.rotating) {
+        const next = takeCleanNode(ctx);
+        if (next) activateNode(ctx, next, { initial: true });
+      }
+      for (const node of [...ctx.queue]) {
+        if (!nodeExited(node)) continue;
+        killNode(node);
+        ctx.nodes.delete(node.slot);
+        const at = ctx.queue.indexOf(node);
+        if (at !== -1) ctx.queue.splice(at, 1);
+        routerLog(`queued exit ${node.ip || "?"} went down; dropping`);
+        persistRouter(ctx);
+      }
+      for (const node of [...ctx.retiring]) {
+        const age = Date.now() - (node.retiredAt || 0);
+        if (nodeExited(node) || node.connections === 0 || age > CFG.queueDrainMs) {
+          killNode(node);
+          ctx.nodes.delete(node.slot);
+          const at = ctx.retiring.indexOf(node);
+          if (at !== -1) ctx.retiring.splice(at, 1);
+          routerLog(`reaped ${node.ip || "?"} slot ${node.slot} conns=${node.connections} age=${Math.round(age / 1000)}s`);
+          persistRouter(ctx);
+        }
+      }
+      reconcileQueue(ctx);
+    } catch (e) {
+      routerLog(`tick error: ${e.message}`);
+    } finally {
+      ctx.ticking = false;
+    }
+  }, 2_000);
+  if (tick.unref) tick.unref();
+
+  process.on("SIGTERM", () => shutdownRouter(ctx));
+  process.on("SIGINT", () => shutdownRouter(ctx));
   await new Promise(() => {});
   return 0;
 }
@@ -2022,7 +2433,7 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     if (rootless) {
       step("rotate", "switching to a fresh exit route");
       try {
-        const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
+        const res = await controlRequest("POST", "/rotate", Math.max(600_000, CFG.queueWaitMs + 60_000));
         if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "rotation returned no exit address");
         after = res.ip;
         info(`new exit ${after}`);
@@ -2093,7 +2504,7 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     }
 
     let verdict = null;
-    if (!cold) {
+    if (!cold && !rootless) {
       info(`probing quota with ${CFG.model}`);
       step("verify", `probing quota with ${CFG.model}`);
       verdict = await confirmUsage(route);
@@ -2111,7 +2522,6 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     clearFailure();
     saveRoute(rootless ? localProxyUrl() : route, after);
     saveState({ lastOkAt: Date.now(), lastIp: after });
-    recordReset();
     return { ok: true, verified: verdict === true, proxy: rootless ? localProxyUrl() : route, ip: after, before };
   } finally {
     releaseLock();
@@ -2310,14 +2720,13 @@ async function cmdRoute(argv) {
     return 1;
   }
   try {
-    const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000) });
+    const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000), waitReady: false });
     const before = st?.ip ?? null;
-    const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
+    const res = await controlRequest("POST", "/rotate", Math.max(600_000, CFG.queueWaitMs + 60_000));
     if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "route rotation failed");
     clearFailure();
     saveRoute(localProxyUrl(), res.ip);
     saveState({ lastOkAt: Date.now(), lastIp: res.ip });
-    recordReset();
     if (!quiet) console.log(`route rotated ${before ?? "?"} -> ${res.ip}`);
     return 0;
   } catch (e) {
@@ -2608,6 +3017,7 @@ function cmdEnv(argv) {
     `export NO_PROXY=${noProxy}`,
     `export no_proxy=${noProxy}`,
     `export ZENDU_WARP_PORT=${routerProxyPort()}`,
+    `export ZENDU_CONTROL_PORT=${CFG.controlPort}`,
     `export ZENDUCODE_MODEL=${CFG.model}`,
     `export OPENCODE_SERVER_PASSWORD=${CFG.password}`,
   ];
