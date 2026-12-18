@@ -76,6 +76,13 @@ if (HELPERS.has(cmd)) {
   env = routeEnv();
 }
 
+if (!HELPERS.has(cmd) && cmd !== "pair") {
+  spawnSync(process.execPath, [LIB, "jailbreak", "sync", "--quiet"], {
+    encoding: "utf8",
+    env: process.env,
+    windowsHide: true,
+  });
+}
 if (!fs.existsSync(bin)) {
   console.error(`missing executable: ${bin}`);
   process.exit(1);
