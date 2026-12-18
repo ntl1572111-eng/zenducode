@@ -10,7 +10,7 @@
 # packages, no kernel modules, no sudo.
 #
 # Flags (when running the file directly):
-#   --tag <tag>          release tag with the engine assets     (default: v1.0)
+#   --tag <tag>          release tag with the engine assets     (default: v1.1)
 #   --ref <git-ref>      git ref for the helper scripts         (default: main)
 #   --local <path>       use a local engine binary instead of downloading
 #   --token <pat>        GitHub token for a private repo (or set GH_TOKEN / ZENDUCODE_TOKEN)
@@ -26,7 +26,7 @@
 set -euo pipefail
 
 REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
-TAG="${ZENDUCODE_TAG:-v1.0}"
+TAG="${ZENDUCODE_TAG:-v1.1}"
 REF="${ZENDUCODE_REF:-main}"
 TOKEN="${GH_TOKEN:-${ZENDUCODE_TOKEN:-}}"
 LOCAL_BINARY=""
@@ -285,6 +285,10 @@ show_logo() {
   "$NODE" "$LIB" logo --tui >&2 || true
 }
 
+sync_prompt() {
+  "$NODE" "$LIB" jailbreak sync --quiet >/dev/null 2>&1 || true
+}
+
 cmd="${1:-}"
 
 case "$cmd" in
@@ -297,16 +301,19 @@ case "$cmd" in
     ;;
   run|mini)
     shift
+    sync_prompt
     apply_route
     mapfile -d '' -t args < <(pin_model "$@")
     exec "$ENGINE" "$cmd" --model "$MODEL" "${args[@]}"
     ;;
   "")
+    sync_prompt
     apply_route
     show_logo
     exec "$ENGINE"
     ;;
   *)
+    sync_prompt
     apply_route
     exec "$ENGINE" "$@"
     ;;
@@ -330,16 +337,9 @@ else
 ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
 
 # Egress: rootless userspace router on loopback (no root, no system packages).
-# The router keeps a FIFO queue of pre-warmed clean exits; ZENDU_QUEUE_SIZE is how many stand
-# ready beyond the active one. ZENDU_QUEUE_PROBE=1 additionally spends a 1-token request to
-# verify quota per new exit (off by default: fresh identities are checked via trace + spent set).
 ZENDU_PROXY=$PROXY
 ZENDU_WARP_PORT=$WARP_PORT
 ZENDU_ROUTE_BACKEND=rootless
-ZENDU_QUEUE_SIZE=4
-ZENDU_QUEUE_CONCURRENCY=3
-ZENDU_QUEUE_PROBE=0
-ZENDU_QUEUE_WAIT_MS=600000
 
 # The tunnel control connection must not ride the exit router.
 ZENDU_TUNNEL_NO_PROXY=.opentunnel.xyz,opentunnel.xyz
@@ -363,6 +363,9 @@ ENV_EOF
   chmod 0600 "$ENV_FILE"
 fi
 mkdir -p "$STATE_DIR" "$(dirname "$WRAPPER")"
+
+say "installing prompts and slash commands"
+"$WRAPPER" install --force || warn "could not write prompts; run: zenducode install"
 
 # ------------------------------------------------------- optional legacy warp
 
