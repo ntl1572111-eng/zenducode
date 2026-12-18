@@ -337,9 +337,16 @@ else
 ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
 
 # Egress: rootless userspace router on loopback (no root, no system packages).
+# The router keeps a FIFO queue of pre-warmed clean exits; ZENDU_QUEUE_SIZE is how many stand
+# ready beyond the active one. ZENDU_QUEUE_PROBE=1 additionally spends a 1-token request to
+# verify quota per new exit (off by default: fresh identities are checked via trace + spent set).
 ZENDU_PROXY=$PROXY
 ZENDU_WARP_PORT=$WARP_PORT
 ZENDU_ROUTE_BACKEND=rootless
+ZENDU_QUEUE_SIZE=4
+ZENDU_QUEUE_CONCURRENCY=3
+ZENDU_QUEUE_PROBE=0
+ZENDU_QUEUE_WAIT_MS=600000
 
 # The tunnel control connection must not ride the exit router.
 ZENDU_TUNNEL_NO_PROXY=.opentunnel.xyz,opentunnel.xyz
