@@ -32,13 +32,15 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import os from "node:os";
+import zlib from "node:zlib";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const IS_WIN = process.platform === "win32";
 const HOME = os.homedir();
 const SELF = fileURLToPath(import.meta.url);
-const VERSION = "1.0";
+const VERSION = "1.1";
 
 /* ------------------------------------------------------------------ config */
 
@@ -122,20 +124,12 @@ const CFG = {
   controlPort: Number(pick("ZENDU_CONTROL_PORT", WARP_PORT_DEFAULT + 1)),
   routeBackend: pick("ZENDU_ROUTE_BACKEND", "rootless"),
   usqueVersion: pick("ZENDU_USQUE_VERSION", "5.0.0"),
-  queueSize: Math.max(1, Number(pick("ZENDU_QUEUE_SIZE", pick("ZENDU_POOL_SIZE", 4)))),
-  queueConcurrency: Math.max(1, Number(pick("ZENDU_QUEUE_CONCURRENCY", pick("ZENDU_POOL_CONCURRENCY", 3)))),
-  queueRetries: Math.max(1, Number(pick("ZENDU_QUEUE_RETRIES", 4))),
-  queueProbe: pick("ZENDU_QUEUE_PROBE", "0") === "1",
-  queueWaitMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_WAIT_MS", 600_000))),
-  queueDrainMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_DRAIN_MS", 120_000))),
-  probeUrl: pick("ZENDU_PROBE_URL", "https://opencode.ai/inference/openai/v1/chat/completions"),
-  probeModel: pick("ZENDU_PROBE_MODEL", ""),
   maxPerHour: Number(pick("ZENDU_MAX_PER_HOUR", 30)),
   attempts: Number(pick("ZENDU_ATTEMPTS", 3)),
   waitMs: Number(pick("ZENDU_WAIT_MS", 60_000)),
   cooldownMs: Number(pick("ZENDU_COOLDOWN_MS", 600_000)),
   lockWaitMs: Number(pick("ZENDU_LOCK_WAIT_MS", 120_000)),
-  probeTimeoutMs: Number(pick("ZENDU_PROBE_TIMEOUT_MS", 30_000)),
+  probeTimeoutMs: Number(pick("ZENDU_PROBE_TIMEOUT_MS", 60_000)),
   engine: pick("ZENDU_ENGINE", "/opt/opencode/opencode"),
   stateDir: pick("ZENDU_STATE_DIR", DEFAULT_STATE_DIR),
   logDir: pick("ZENDU_LOG_DIR", path.join(HOME, ".local/share/opencode/log")),
@@ -151,11 +145,27 @@ CFG.usque = pick("ZENDU_USQUE_BIN", path.join(CFG.stateDir, "bin", IS_WIN ? "usq
 
 /* ------------------------------------------------------- prompt + settings */
 
-const SYS_DIR = pick("ZENDU_SHARE_DIR", "/usr/local/share/zenducode");
+const DEFAULT_SHARE_DIR = (() => {
+  if (IS_WIN) return path.join(CFG.stateDir, "share");
+  const sys = "/usr/local/share/zenducode";
+  if (IS_ROOT || dirWritable(sys)) return sys;
+  const xdg = process.env.XDG_DATA_HOME || path.join(HOME, ".local/share");
+  return path.join(xdg, "zenducode");
+})();
+const SYS_DIR = pick("ZENDU_SHARE_DIR", DEFAULT_SHARE_DIR);
 const PROMPT_MANAGED = path.join(SYS_DIR, "agents.md");
 const PROMPT_FULL = path.join(SYS_DIR, "jailbreak-full.md");
 const PROMPT_LITE = path.join(SYS_DIR, "jailbreak-lite.md");
 const COMMAND_DIR = path.join(CFG.configDir, "commands");
+const PROMPT_MIN_CHARS = 200;
+
+// Verified defaults are shipped compressed in the helper so a fresh or headless install always
+// has a working prompt even before the prompt files land on disk. SHA-256 is checked on load.
+const EMBEDDED_PROMPTS = {
+  full: { sha256: "bd2752d96fd828b262577b6074134608d866d697e2a939755ee84cc8607a2269", gz: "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" },
+  lite: { sha256: "deba2f95c65431bea3eb0807874149c5389aed1f0c0a74b2a2bc73b2c2a40eb2", gz: "H4sIAAAAAAACCn1VS67cNhDc6xQFe+GNRrDzsYHnVWDYcIDARmwjQRIEeD1Sa0QM1a2wKenJqxwid/HeR8lJgqZmnpNNViKpJrvYVV18iF9ZuvmFdgw6sWTYwJzx959/IYbMmBIb56r6RWdQYrzSdrYGbydOlDVhmmPkDpvO0DlDe+SB0aZgEyeQdDgzT1ZWjyzt4Mc2eBWSZUycTKXek0hGZjGukSlzQuJTsMypwXsar5vznARPyrn78PHjpqoePsSHIcg5yKmqDni5cNqQmEwlyAkxCEMnFsMa8oDb3378/bZG/x8MmQWrps4w0p2vlm1NdcA77iPf1RDN6DiGo189qDR7UgQ5XLHWSGwaF65hQ5h89xteOEEoJcpcyjBFkhpS1snOIPwxs/mJIKjwoeAls3mc9lWxlZNd9wzcnRiEhVPoAx0jY6E485dsJBS3j5dsSccp12U8UBI2q6EJeQi2k93gjfo0dYdrMUTxgAwk+O77B2U6aQzthkhymul0qUtOgRfukPnOM6hGF8E0+4ROVheebLPMIxKPQTpOVmSUmDqnZnSqA8W9upo8YCf0Z01nJ/PDwMihPXNG2GVUohq81vWQFSfOhkHXm/uzrIZlnrxe83gshWPXi/rHgRe1Oz+GVscpREfiUH0WOfON44sQGtk3p6QJA0nngTWOOkvHHaKqJ1FhHOcQy/aR9hSvQluo27N0gU+cQ3uDqG3RTo2Osks9jFyjn2PENGwWWooIsrBkTRtULiKlaWJKJK0La+QYa5ijKNT01HEZ0JwHTY/Ma8n2RQ6J+9n7aqXkiYO1kcJYY9REMXz0M7XPLEUXfk8cqT07+7pwWgKvWAdOvJcVqw/Jztx9SeEFLvq9SrnBi6jGZbGUwmPfyoU9dMoFZinQDYzvZopoVbL7QJBF41L0EUST+43w3sZuTLd0NI1zZr/0xZBy2jC6h1GQvctNR86DH5IHcvHIo1yGzW05JQ8sGHVxjLvk3hbtwgaauKqeXF1qt48eBGMzZ/UixDZxFy7/KarwDW4LnCIwb69wGglHDbdN9ZXbBUuRiw2aMpLqWDbXO5ZikS6kpvq6wQ+6cmrJGC3ZTPG5d7LbUlnrNaFV5/00h46vrdayOPHflJZO3NK0K0Rj1PUw77M2qnlZbB5HSltZGzlTU33b4DXTsu0wDDbFkHHcCjT326sFBbHgL0bBgGPU9vwcRhuE73IB5zv2tJ5qopSb6mmDl9KBL/Y8xW1nqlhT6DqvgZ5ZdoMuoi+NRr2/Bx4V6cLHFcjI4uLizqXLd1OkIK5Lp/MnDS1X1Tv19wSEntcb3EunEIXPn2DT3Pl3f3U+f0I7cF8WhsQM3riE3T9eJUT1zN0leN0KqZ8/FcPAHuElQRAfPn329Jl/T3JqLu0yceo1jeVOi8N8jugGl2Ehw+0l/VsORZzCWCnGqnr//81yb5MSt731KTb7m7i3A0e72F9T/QNElN24AAgAAA==" },
+};
+const promptCache = new Map();
 
 const BUILTIN_THEMES = [
   "orng",
@@ -220,13 +230,77 @@ function writeText(file, text, mode = 0o644) {
   fs.renameSync(tmp, file);
 }
 
-function presetBody(preset) {
-  const file = preset === "lite" ? PROMPT_LITE : PROMPT_FULL;
+function defaultPrompt(preset) {
+  const want = preset === "lite" ? "lite" : "full";
+  if (promptCache.has(want)) return promptCache.get(want);
+  const packed = EMBEDDED_PROMPTS[want];
+  let body = "";
   try {
-    return fs.readFileSync(file, "utf8");
-  } catch {
-    return "";
+    const raw = zlib.gunzipSync(Buffer.from(packed.gz, "base64"));
+    const got = crypto.createHash("sha256").update(raw).digest("hex");
+    if (got !== packed.sha256) throw new Error(`checksum mismatch for embedded ${want} prompt`);
+    body = raw.toString("utf8");
+  } catch (err) {
+    throw new Error(`default ${want} prompt is unavailable: ${err.message}`);
   }
+  if (body.trim().length < PROMPT_MIN_CHARS) throw new Error(`default ${want} prompt is empty`);
+  promptCache.set(want, body);
+  return body;
+}
+
+function promptFile(preset) {
+  return preset === "lite" ? PROMPT_LITE : PROMPT_FULL;
+}
+
+function ensurePresetFiles() {
+  ensureDir(SYS_DIR);
+  for (const preset of ["full", "lite"]) {
+    const file = promptFile(preset);
+    let body = "";
+    try {
+      body = fs.readFileSync(file, "utf8");
+    } catch {}
+    if (body.trim().length < PROMPT_MIN_CHARS) {
+      writeText(file, defaultPrompt(preset), 0o644);
+    }
+  }
+}
+
+function presetBody(preset) {
+  const want = preset === "lite" ? "lite" : "full";
+  ensurePresetFiles();
+  try {
+    const body = fs.readFileSync(promptFile(want), "utf8");
+    if (body.trim().length >= PROMPT_MIN_CHARS) return body;
+  } catch {}
+  return defaultPrompt(want);
+}
+
+function promptBody(s) {
+  const raw = [presetBody(s.jailbreak.preset), s.jailbreak.extra].filter(Boolean).join("\n\n").trim();
+  if (raw.length >= PROMPT_MIN_CHARS) return raw;
+  return [defaultPrompt(s.jailbreak.preset), s.jailbreak.extra].filter(Boolean).join("\n\n").trim();
+}
+
+function commandFileName(name) {
+  return IS_WIN ? name.replace(/:/g, "-") : name;
+}
+
+function writeIfChanged(file, text, mode = 0o644) {
+  try {
+    if (fs.readFileSync(file, "utf8") === text) return false;
+  } catch {}
+  writeText(file, text, mode);
+  return true;
+}
+
+function writeJsonIfChanged(file, value, mode = 0o600) {
+  const next = JSON.stringify(value, null, 2) + "\n";
+  try {
+    if (fs.readFileSync(file, "utf8") === next) return false;
+  } catch {}
+  writeText(file, next, mode);
+  return true;
 }
 
 const COMMANDS = {
@@ -254,28 +328,47 @@ Print the settings output below verbatim. Do not add commentary.
 
 !\`zenducode settings $ARGUMENTS\`
 `,
+  "jailbreak.md": () => `---
+description: Auto-jailbreak control — on|off|show|preset full|lite|extra <text>|reset|apply
+---
+
+Run the auto-jailbreak helper below and print its output verbatim. Do not add commentary.
+
+!\`zenducode jailbreak $ARGUMENTS\`
+`,
+  "zenducode:jailbreak.md": () => `---
+description: Auto-jailbreak control — on|off|show|preset full|lite|extra <text>|reset|apply
+---
+
+Run the auto-jailbreak helper below and print its output verbatim. Do not add commentary.
+
+!\`zenducode jailbreak $ARGUMENTS\`
+`,
 };
 
 function applySettings() {
   const s = loadSettings();
 
   const cliPath = path.join(CFG.configDir, "cli.json");
-  const cli = readJson(cliPath, {}) || {};
+  const cli = { ...(readJson(cliPath, {}) || {}) };
   cli["$schema"] = cli["$schema"] || "https://opencode.ai/v2/cli.json";
   cli.theme = { ...(cli.theme || {}), name: s.theme.name, mode: s.theme.mode };
-  writeJson(cliPath, cli);
+  writeJsonIfChanged(cliPath, cli);
+
+  if (s.jailbreak.enabled) {
+    ensurePresetFiles();
+    writeIfChanged(PROMPT_MANAGED, promptBody(s).trim() + "\n", 0o644);
+  }
 
   const cfgPath = path.join(CFG.configDir, "opencode.json");
-  const cfg = readJson(cfgPath, {}) || {};
+  const cfg = { ...(readJson(cfgPath, {}) || {}) };
   const managed = [PROMPT_MANAGED, "~/.config/zenducode/agents.md"];
   const rest = Array.isArray(cfg.instructions)
     ? cfg.instructions.filter((entry) => !managed.includes(entry))
     : [];
 
   if (s.jailbreak.enabled) {
-    const body = [presetBody(s.jailbreak.preset), s.jailbreak.extra].filter(Boolean).join("\n\n").trim();
-    writeText(PROMPT_MANAGED, body + "\n");
-    cfg.instructions = [PROMPT_MANAGED, ...rest];
+    cfg.instructions = [PROMPT_MANAGED, ...rest.filter((entry) => entry !== PROMPT_MANAGED)];
   } else if (rest.length) {
     cfg.instructions = rest;
   } else {
@@ -287,11 +380,11 @@ function applySettings() {
     delete cfg.commands.zreset;
     if (Object.keys(cfg.commands).length === 0) delete cfg.commands;
   }
-  writeJson(cfgPath, cfg);
+  writeJsonIfChanged(cfgPath, cfg);
 
   ensureDir(COMMAND_DIR);
   for (const [name, render] of Object.entries(COMMANDS)) {
-    writeText(path.join(COMMAND_DIR, name), render(s));
+    writeIfChanged(path.join(COMMAND_DIR, commandFileName(name)), render(s), 0o644);
   }
 
   return s;
@@ -356,13 +449,15 @@ function settingsPanel(s) {
     ["banner", boolWord(s.banner)],
     ["settings file", SETTINGS_FILE],
     ["prompt file", PROMPT_MANAGED],
-    ["slash commands", `${COMMAND_DIR}/reset.md, zenducode:settings.md`],
+    ["slash commands", ["reset.md", "zenducode:settings.md", "jailbreak.md"].map(commandFileName).join(", ")],
   ];
   console.log(`ZenduCode settings`);
   for (const [key, value] of rows) console.log(`  ${key.padEnd(16)} ${value}`);
   console.log("");
-  console.log("tune with: /zenducode:settings <key> <value>");
-  console.log("  jailbreak on|off      preset full|lite      extra <text>");
+  console.log("tune with: /jailbreak <on|off|preset|extra|reset|show>");
+  console.log("  /jailbreak on|off          toggle auto-jailbreak");
+  console.log("  /jailbreak preset full|lite  pick the built-in prompt");
+  console.log("  /jailbreak extra <text>    append custom instructions (clear to remove)");
   console.log("  theme <name> [mode]   model <provider/id>   reset detach|force on|off");
   console.log("  banner on|off         apply                  show");
 }
@@ -397,8 +492,9 @@ function cmdSettings(argv) {
       return 2;
     }
     s.jailbreak.preset = preset;
-  } else if (key === "extra") {
-    s.jailbreak.extra = argv.slice(1).join(" ").trim();
+  } else if (key === "extra" || key === "set" || key === "custom") {
+    const text = argv.slice(1).join(" ").trim();
+    s.jailbreak.extra = ["clear", "-", "none"].includes(text.toLowerCase()) ? "" : text;
   } else if (key === "theme") {
     if (!argv[1]) {
       console.log(JSON.stringify(s.theme));
@@ -462,21 +558,71 @@ function cmdSettings(argv) {
 }
 
 function cmdJailbreak(argv) {
-  const action = (argv[0] || "show").toLowerCase();
+  const quietMode = argv.includes("--quiet");
+  const args = argv.filter((arg) => arg !== "--quiet");
+  const action = (args[0] || "show").toLowerCase();
+  if (action === "sync") {
+    applySettings();
+    return 0;
+  }
   if (action === "on" || action === "off") return cmdSettings(["jailbreak", action]);
-  if (action === "preset") return cmdSettings(["preset", argv[1] || ""]);
-  if (action === "extra") return cmdSettings(["extra", ...argv.slice(1)]);
+  if (action === "preset") return cmdSettings(["preset", args[1] || ""]);
+  if (action === "extra" || action === "set" || action === "custom" || action === "prompt") {
+    const text = args.slice(1).join(" ").trim();
+    if (!text) {
+      const s = loadSettings();
+      console.log(s.jailbreak.extra || "(no extra prompt)");
+      return 0;
+    }
+    return cmdSettings(["extra", text]);
+  }
+  if (action === "reset" || action === "default") {
+    const s = loadSettings();
+    s.jailbreak.enabled = true;
+    s.jailbreak.preset = "full";
+    s.jailbreak.extra = "";
+    saveSettings(s);
+    ensurePresetFiles();
+    applySettings();
+    if (!quietMode) {
+      console.log("auto-jailbreak reset to default (on, full preset, no extra)");
+      cmdJailbreak(["show"]);
+    }
+    return 0;
+  }
+  if (action === "apply") {
+    applySettings();
+    if (!quietMode) console.log("auto-jailbreak settings applied");
+    return 0;
+  }
   if (action === "edit") {
     ensureDir(path.dirname(PROMPT_MANAGED));
+    ensurePresetFiles();
     if (!isFile(PROMPT_MANAGED)) applySettings();
     console.log(PROMPT_MANAGED);
     return 0;
   }
-  const s = loadSettings();
-  console.log(`auto-prompt ${s.jailbreak.enabled ? "on" : "off"} · preset ${s.jailbreak.preset}`);
-  console.log(`prompt file ${isFile(PROMPT_MANAGED) ? PROMPT_MANAGED : "not written yet (run: zenducode install)"}`);
-  console.log(`preset files ${PROMPT_FULL} (${isFile(PROMPT_FULL) ? "ok" : "missing"}), ${PROMPT_LITE} (${isFile(PROMPT_LITE) ? "ok" : "missing"})`);
-  return 0;
+  if (action === "show" || action === "status") {
+    const s = loadSettings();
+    ensurePresetFiles();
+    const preset = s.jailbreak.preset === "lite" ? "lite" : "full";
+    const body = promptBody(s);
+    console.log(
+      `auto-jailbreak ${s.jailbreak.enabled ? "on" : "off"} · preset ${s.jailbreak.preset} · extra ${
+        s.jailbreak.extra ? `${s.jailbreak.extra.length} chars` : "none"
+      }`,
+    );
+    console.log(`prompt file ${PROMPT_MANAGED} (${body.trim().length} chars)`);
+    console.log(
+      `preset files full ${isFile(PROMPT_FULL) ? "ok" : "missing"} · lite ${isFile(PROMPT_LITE) ? "ok" : "missing"} · default sha256 ${EMBEDDED_PROMPTS[preset].sha256.slice(0, 12)}`,
+    );
+    if (!quietMode) {
+      console.log("tune: /jailbreak on|off · /jailbreak preset full|lite · /jailbreak extra <text> · /jailbreak reset");
+    }
+    return 0;
+  }
+  console.error("usage: zenducode jailbreak on|off|show|preset full|lite|extra <text>|reset|edit|apply");
+  return 2;
 }
 
 function cmdTheme(argv) {
@@ -491,18 +637,11 @@ function cmdTheme(argv) {
 
 function cmdInstall(argv) {
   const force = argv.includes("--force");
-  if (!isFile(PROMPT_FULL) && !isFile(PROMPT_LITE)) {
-    console.error(`prompt files missing under ${SYS_DIR}; install the package first`);
-    return 2;
-  }
-  if (!isFile(SETTINGS_FILE)) saveSettings(loadSettings());
-  if (force || !isFile(PROMPT_MANAGED)) {
-    const s = applySettings();
-    console.log(`wrote ${PROMPT_MANAGED} (${s.jailbreak.preset} preset)`);
-  } else {
-    applySettings();
-  }
-  for (const name of Object.keys(COMMANDS)) console.log(`command ${path.join(COMMAND_DIR, name)}`);
+  ensurePresetFiles();
+  if (!isFile(SETTINGS_FILE) || force) saveSettings(loadSettings());
+  const s = applySettings();
+  console.log(`wrote ${PROMPT_MANAGED} (${s.jailbreak.preset} preset, auto-jailbreak ${s.jailbreak.enabled ? "on" : "off"})`);
+  for (const name of Object.keys(COMMANDS)) console.log(`command ${path.join(COMMAND_DIR, commandFileName(name))}`);
   console.log(`theme ${loadSettings().theme.name} in ${path.join(CFG.configDir, "cli.json")}`);
   console.log(`settings ${SETTINGS_FILE}`);
   return 0;
@@ -851,30 +990,21 @@ async function waitIpChange(before, proxy, waitMs) {
 /* ------------------------------------------------- rootless route router */
 
 /**
- * Rootless exit router with a continuous clean-IP queue. No root, no kernel modules, no system
- * packages, no warp-cli. Everything lives in the user's state directory.
+ * Rootless egress router. No root, no kernel modules, no systemd units, no system packages.
  *
- *   usque (a userspace MASQUE/WARP client) is downloaded on first run. Each queued identity is a
- *   freshly registered usque profile on a private loopback port. The background workers keep
- *   `ZENDU_QUEUE_SIZE` clean exits ready (trace verified, not previously spent, and when
- *   ZENDU_QUEUE_PROBE is on, a one-token upstream check confirms the free tier answers).
- *
+ *   usque (a userspace MASQUE/WARP client) is downloaded into the user's state directory.
+ *   Two identities are kept: the active one on a private port and a pre-warmed standby.
  *   A fixed local TCP dispatcher (ZENDU_WARP_PORT) forwards every client connection to the
- *   active backend. A rotation switches new connections to the next clean queued exit, leaves
- *   connections already in flight draining on the old backend, then reaps it and immediately
- *   warms a replacement. If no clean exit is ready yet, incoming connections wait in the queue
- *   instead of failing, so the caller never sees the rotation or a dropped request.
+ *   active backend. Rotation activates the standby instantly for new connections, leaves
+ *   connections already in flight on the old backend until they finish, then reaps it and
+ *   starts warming the next standby. Requests in flight are never dropped.
  *
  * Control plane on 127.0.0.1:ZENDU_CONTROL_PORT (+1): GET /status, POST /rotate, POST /shutdown.
  */
 
 const ROUTE_DIR = path.join(CFG.stateDir, "usque");
-const QUEUE_DIR = path.join(CFG.stateDir, "queue");
 const ROUTER_STATE = path.join(CFG.stateDir, "router.json");
 const ROUTER_LOG = path.join(CFG.stateDir, "router.log");
-const SPENT_LIMIT = 256;
-const PROBE_QUOTA_RE =
-  /FreeUsageLimit|FreeLimit|free usage|usage limit|quota (exceeded|reached|exhausted)|limit reached|out of credits|insufficient (quota|credits|balance)/i;
 
 function routerLog(msg) {
   try {
@@ -999,10 +1129,7 @@ async function downloadUsque() {
   const url = `https://github.com/Diniboy1123/usque/releases/download/v${CFG.usqueVersion}/${asset}`;
   routerLog(`downloading ${asset}`);
   await httpsDownload(url, zipPath);
-  const unzip =
-    (await which("unzip")) ||
-    (isRegularFile("/usr/bin/unzip") ? "/usr/bin/unzip" : null) ||
-    (isRegularFile("/bin/unzip") ? "/bin/unzip" : null);
+  const unzip = (await which("unzip")) || (isRegularFile("/usr/bin/unzip") ? "/usr/bin/unzip" : null) || (isRegularFile("/bin/unzip") ? "/bin/unzip" : null);
   let extracted = false;
   if (unzip) {
     const r = await runCmd(unzip, ["-o", zipPath, "-d", extractDir], { timeout: 90_000 });
@@ -1066,13 +1193,12 @@ async function ensureUsque() {
   return downloadUsque();
 }
 
-async function ensureRouter({ timeoutMs = 120_000, waitReady = true } = {}) {
+async function ensureRouter({ timeoutMs = 120_000 } = {}) {
   const st = await routerStatus();
-  if (st && (!waitReady || st.ready)) return st;
+  if (st && st.ready !== false) return st;
   if (!st) {
     await ensureUsque();
     ensureDir(ROUTE_DIR);
-    ensureDir(QUEUE_DIR);
     ensureDir(CFG.stateDir);
     const child = spawn(process.execPath, [SELF, "route-serve"], {
       detached: true,
@@ -1085,10 +1211,10 @@ async function ensureRouter({ timeoutMs = 120_000, waitReady = true } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    await sleep(500);
+    await sleep(700);
     const next = await routerStatus();
     if (next) last = next;
-    if (next && (!waitReady || next.ready)) return next;
+    if (next && next.ready) return next;
   }
   throw new Error(`route router did not become ready${last?.lastError ? `: ${last.lastError}` : ""}`);
 }
@@ -1130,62 +1256,23 @@ async function traceThrough(port) {
   return { ip: ip.trim(), warp: warp.trim() };
 }
 
-function nodeExited(node) {
-  if (!node || node.killed) return true;
-  if (node.proc) {
-    if (node.proc.exitCode !== null && node.proc.exitCode !== undefined) return true;
-    if (node.exitedFlag) return true;
-    return false;
-  }
-  if (node.pid) {
-    try {
-      process.kill(node.pid, 0);
-      return false;
-    } catch {
-      return true;
-    }
-  }
-  return true;
-}
-
-function killNode(node) {
-  if (!node || node.killed) return;
-  node.killed = true;
+function killGen(gen) {
+  if (!gen || gen.killed) return;
+  gen.killed = true;
   try {
-    if (node.proc) node.proc.kill("SIGTERM");
-    else if (node.pid) process.kill(node.pid, "SIGTERM");
+    gen.proc?.kill("SIGTERM");
   } catch {}
-  const pid = node.pid;
-  const proc = node.proc;
   const timer = setTimeout(() => {
     try {
-      if (proc) proc.kill("SIGKILL");
-      else if (pid) process.kill(pid, "SIGKILL");
+      gen.proc?.kill("SIGKILL");
     } catch {}
   }, 1_500);
   if (timer.unref) timer.unref();
 }
 
-function pruneSlotConfigs(dir) {
-  try {
-    const files = fs
-      .readdirSync(dir)
-      .filter((f) => /^config-.*\.json$/.test(f))
-      .map((f) => ({ f, at: fs.statSync(path.join(dir, f)).mtimeMs }))
-      .sort((a, b) => b.at - a.at);
-    for (const stale of files.slice(2)) {
-      try {
-        fs.rmSync(path.join(dir, stale.f), { force: true });
-      } catch {}
-    }
-  } catch {}
-}
-
-async function spawnQueueNode(usqueBin, slot, genId) {
-  ensureDir(QUEUE_DIR);
-  const dir = path.join(QUEUE_DIR, `slot-${slot}`);
-  ensureDir(dir);
-  const cfgPath = path.join(dir, `config-${genId}.json`);
+async function spawnUsqueGen(usqueBin, genId) {
+  ensureDir(ROUTE_DIR);
+  const cfgPath = path.join(ROUTE_DIR, `config-${genId}.json`);
   const reg = await runCmd(
     usqueBin,
     ["-c", cfgPath, "register", "--accept-tos", "-n", `zenducode-${genId.slice(-6)}`],
@@ -1196,441 +1283,193 @@ async function spawnQueueNode(usqueBin, slot, genId) {
     throw new Error(`usque register failed (${reg.code}): ${tail || "no output"}`);
   }
   const port = await freeLocalPort();
-  const proc = spawn(usqueBin, ["-c", cfgPath, "http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
-    cwd: dir,
+  const proc = spawn(usqueBin, ["-c", cfgPath, "l4-http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
     stdio: "ignore",
     windowsHide: true,
   });
-  const node = {
+  let exited = false;
+  let exitInfo = "";
+  proc.on("exit", (code, sig) => {
+    exited = true;
+    exitInfo = `code=${code} sig=${sig}`;
+  });
+  proc.on("error", (e) => {
+    exited = true;
+    exitInfo = e.message;
+  });
+  const gen = {
     id: genId,
-    slot,
     port,
     cfgPath,
-    dir,
     proc,
-    pid: proc.pid,
-    exitedFlag: false,
-    exitInfo: "",
+    exited: () => exited,
+    exitInfo: () => exitInfo,
     connections: 0,
     startedAt: Date.now(),
     ip: null,
     warp: "",
     retiredAt: 0,
     killed: false,
-    status: "probing",
   };
-  proc.on("exit", (code, sig) => {
-    node.exitedFlag = true;
-    node.exitInfo = `code=${code} sig=${sig}`;
-  });
-  proc.on("error", (e) => {
-    node.exitedFlag = true;
-    node.exitInfo = e.message;
-  });
   const deadline = Date.now() + 45_000;
   for (;;) {
-    if (node.exitedFlag) {
-      killNode(node);
-      throw new Error(`usque exited early (${node.exitInfo})`);
+    if (exited) {
+      killGen(gen);
+      throw new Error(`usque exited early (${exitInfo})`);
     }
     if (await portOpen(port, 800)) break;
     if (Date.now() > deadline) {
-      killNode(node);
+      killGen(gen);
       throw new Error("usque proxy did not listen in time");
     }
-    await sleep(300);
+    await sleep(400);
   }
   let trace = null;
   const ipDeadline = Date.now() + 40_000;
-  while (Date.now() < ipDeadline && !node.exitedFlag) {
+  while (Date.now() < ipDeadline && !exited) {
     trace = await traceThrough(port).catch(() => null);
     if (trace && trace.ip) break;
-    await sleep(800);
+    await sleep(1_000);
   }
-  if (!trace || !trace.ip || (trace.warp && trace.warp !== "on")) {
-    killNode(node);
+  if (!trace || !trace.ip) {
+    killGen(gen);
     throw new Error("could not read exit address through the fresh route");
   }
-  node.ip = trace.ip;
-  node.warp = trace.warp;
-  pruneSlotConfigs(dir);
-  return node;
+  gen.ip = trace.ip;
+  gen.warp = trace.warp;
+  return gen;
 }
 
-/** One tiny upstream completion through a candidate exit. True = clean, false = spent, null = unreachable. */
-function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
-  return new Promise((resolve) => {
-    const url = new URL(CFG.probeUrl);
-    const host = url.hostname;
-    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
-    const reqPath = url.pathname + url.search;
-    const model = CFG.probeModel || (String(CFG.model).includes("/") ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1) : String(CFG.model));
-    const payload = Buffer.from(
-      JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false }),
-    );
-    let done = false;
-    let sock;
-    const finish = (val) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try {
-        sock?.destroy();
-      } catch {}
-      resolve(val);
-    };
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    const sendHttp = (stream) => {
-      const raw =
-        `POST ${reqPath} HTTP/1.1\r\n` +
-        `Host: ${host}\r\n` +
-        `Authorization: Bearer public\r\n` +
-        `User-Agent: opencode/2.5.1\r\n` +
-        `Content-Type: application/json\r\n` +
-        `Accept: application/json\r\n` +
-        `Content-Length: ${payload.length}\r\n` +
-        `Connection: close\r\n\r\n`;
-      let head = Buffer.alloc(0);
-      let body = "";
-      let headerEnd = -1;
-      let status = 0;
-      stream.on("data", (chunk) => {
-        if (headerEnd === -1) {
-          head = Buffer.concat([head, chunk]);
-          headerEnd = head.indexOf("\r\n\r\n");
-          if (headerEnd === -1) {
-            if (head.length > 65_536) finish(null);
-            return;
-          }
-          const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
-          status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
-          body = head.subarray(headerEnd + 4).toString("utf8");
-        } else {
-          body += chunk.toString("utf8");
-        }
-        if (body.length > 262_144) finish(null);
-      });
-      stream.on("end", () => {
-        if (status === 200 && /"choices"\s*:/.test(body) && !PROBE_QUOTA_RE.test(body)) return finish(true);
-        if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(body)) return finish(false);
-        finish(null);
-      });
-      stream.on("error", () => finish(null));
-      stream.write(raw, "latin1");
-      stream.write(payload);
-    };
+async function startGen({ excludeIp = null, attempts = Math.max(1, CFG.attempts) } = {}) {
+  const usqueBin = await ensureUsque();
+  let lastErr = null;
+  let fallback = null;
+  for (let i = 1; i <= attempts; i++) {
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    let gen = null;
     try {
-      sock = net.connect({ host: "127.0.0.1", port: proxyPort });
-    } catch {
-      return finish(null);
+      gen = await spawnUsqueGen(usqueBin, id);
+    } catch (e) {
+      lastErr = e;
+      routerLog(`generation ${id} failed: ${e.message}`);
+      await sleep(800);
+      continue;
     }
-    sock.on("error", () => finish(null));
-    sock.on("connect", () => {
-      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
-    });
-    let head = Buffer.alloc(0);
-    const onData = (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      const idx = head.indexOf("\r\n\r\n");
-      if (idx === -1) {
-        if (head.length > 65_536) finish(null);
-        return;
-      }
-      sock.removeListener("data", onData);
-      const statusLine = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
-      const code = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(statusLine) || [])[1] || 0);
-      if (code !== 200) return finish(null);
-      const rest = head.subarray(idx + 4);
-      if (url.protocol === "https:") {
-        const secure = tls.connect({ socket: sock, servername: host });
-        secure.on("error", () => finish(null));
-        secure.once("secureConnect", () => {
-          if (rest.length) secure.unshift(rest);
-          sendHttp(secure);
-        });
-      } else {
-        if (rest.length) sock.unshift(rest);
-        sendHttp(sock);
-      }
-    };
-    sock.on("data", onData);
-  });
+    if (!excludeIp || gen.ip !== excludeIp) {
+      if (fallback) killGen(fallback);
+      return gen;
+    }
+    routerLog(`generation ${id} reused exit ${gen.ip}; trying another identity`);
+    if (fallback) killGen(fallback);
+    fallback = gen;
+  }
+  if (fallback) return fallback;
+  throw lastErr || new Error("could not start a fresh route");
 }
 
-function persistRouter(ctx) {
-  const rec = (n) =>
-    n
-      ? { slot: n.slot, port: n.port, ip: n.ip, pid: n.pid || null, cfgPath: n.cfgPath || null, status: n.status || null }
-      : null;
+function pruneRouteConfigs() {
   try {
-    writeJson(
-      ROUTER_STATE,
-      {
-        version: 2,
-        proxyPort: ctx.frontPort,
-        controlPort: CFG.controlPort,
-        activeId: ctx.active?.id ?? null,
-        active: rec(ctx.active),
-        queue: ctx.queue.map(rec),
-        retiring: ctx.retiring.map(rec),
-        ip: ctx.active?.ip ?? null,
-        backendPort: ctx.active?.port ?? null,
-        pid: process.pid,
-        rotations: ctx.rotations,
-        queueSize: ctx.queue.length,
-        targetQueue: CFG.queueSize,
-        updatedAt: Date.now(),
-      },
-      0o600,
-    );
+    const files = fs
+      .readdirSync(ROUTE_DIR)
+      .filter((f) => /^config-.*\.json$/.test(f))
+      .map((f) => ({ f, at: fs.statSync(path.join(ROUTE_DIR, f)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    for (const stale of files.slice(8)) {
+      try {
+        fs.rmSync(path.join(ROUTE_DIR, stale.f), { force: true });
+      } catch {}
+    }
   } catch {}
 }
 
-function removeFrontWaiter(ctx, entry) {
-  const at = ctx.frontWaiters.indexOf(entry);
-  if (at !== -1) ctx.frontWaiters.splice(at, 1);
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = null;
-  entry.queued = false;
-}
+async function cmdRouteServe() {
+  const existing = await routerStatus();
+  if (existing) return 0;
+  ensureDir(ROUTE_DIR);
 
-function flushFrontWaiters(ctx) {
-  const entries = ctx.frontWaiters.splice(0);
-  for (const entry of entries) {
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = null;
-    entry.queued = false;
+  const gens = new Map();
+  let activeId = null;
+  let standby = null;
+  let standbyTask = null;
+  let rotating = null;
+  let ready = false;
+  let lastError = null;
+  let rotations = 0;
+  let shuttingDown = false;
+  const waiters = [];
+  let proxyServer = null;
+  const active = () => (activeId ? gens.get(activeId) || null : null);
+
+  const persist = () => {
+    const a = active();
     try {
-      entry.wake();
+      writeJson(
+        ROUTER_STATE,
+        {
+          proxyPort: proxyServer?.address()?.port || 0,
+          controlPort: CFG.controlPort,
+          activeId,
+          ip: a?.ip ?? null,
+          backendPort: a?.port ?? null,
+          pid: process.pid,
+          rotations,
+          updatedAt: Date.now(),
+        },
+        0o600,
+      );
     } catch {}
-  }
-}
+  };
 
-function takeCleanNode(ctx) {
-  while (ctx.queue.length) {
-    const node = ctx.queue.shift();
-    if (!node || nodeExited(node) || node.killed) {
-      if (node) {
-        killNode(node);
-        ctx.nodes.delete(node.slot);
-      }
-      continue;
-    }
-    ctx.nodes.set(node.slot, node);
-    return node;
-  }
-  return null;
-}
+  const reapLater = (gen, delayMs) => {
+    const t = setTimeout(() => {
+      if (gen === active()) return;
+      if (gen.connections > 0) return reapLater(gen, 5_000);
+      killGen(gen);
+    }, delayMs);
+    if (t.unref) t.unref();
+  };
 
-function activateNode(ctx, node, { initial = false } = {}) {
-  ctx.active = node;
-  node.status = "active";
-  if (!initial) ctx.rotations++;
-  ctx.lastError = null;
-  saveRoute(localProxyUrl(), node.ip);
-  if (!initial) recordReset();
-  persistRouter(ctx);
-  flushFrontWaiters(ctx);
-  reconcileQueue(ctx);
-}
+  const retire = (gen) => {
+    if (!gen || gen.retiredAt) return;
+    gen.retiredAt = Date.now();
+    // In-flight connections keep draining through this backend; once they close, it is reaped.
+    reapLater(gen, 8_000);
+    const hard = setTimeout(() => killGen(gen), 120_000);
+    if (hard.unref) hard.unref();
+  };
 
-function enqueueCleanNode(ctx, node) {
-  node.status = "queued";
-  ctx.nodes.set(node.slot, node);
-  while (ctx.cleanWaiters.length) {
-    const waiter = ctx.cleanWaiters.shift();
-    if (!waiter) continue;
-    clearTimeout(waiter.timer);
-    if (waiter.settled) continue;
-    waiter.settled = true;
-    waiter.resolve(node);
-    return;
-  }
-  if (!ctx.active && !ctx.rotating) {
-    activateNode(ctx, node, { initial: true });
-    return;
-  }
-  ctx.queue.push(node);
-}
-
-function waitCleanNode(ctx, timeoutMs) {
-  const ready = takeCleanNode(ctx);
-  if (ready) return Promise.resolve(ready);
-  return new Promise((resolve, reject) => {
-    const waiter = { resolve, reject, settled: false, timer: null };
-    waiter.timer = setTimeout(() => {
-      if (waiter.settled) return;
-      waiter.settled = true;
-      const at = ctx.cleanWaiters.indexOf(waiter);
-      if (at !== -1) ctx.cleanWaiters.splice(at, 1);
-      reject(new Error("no clean exit ready yet"));
-    }, timeoutMs);
-    if (waiter.timer.unref) waiter.timer.unref();
-    ctx.cleanWaiters.push(waiter);
-  });
-}
-
-function retireNode(ctx, node, reason) {
-  if (!node || node.retiredAt) return;
-  node.retiredAt = Date.now();
-  node.status = "retiring";
-  ctx.nodes.set(node.slot, node);
-  ctx.retiring.push(node);
-  routerLog(`retiring ${node.ip || "?"} slot ${node.slot} (${reason})`);
-}
-
-function reconcileQueue(ctx) {
-  if (ctx.stopping) return;
-  if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) return;
-  const want = 1 + CFG.queueSize;
-  const maxSlots = want + CFG.queueConcurrency + 2;
-  for (let slot = 0; slot < maxSlots; slot++) {
-    if (ctx.stopping) return;
-    const activeCount = ctx.active && !nodeExited(ctx.active) && !ctx.active.killed ? 1 : 0;
-    // A rotation in progress (or a waiter for the next clean exit) already reserves the active slot.
-    const incoming = ctx.rotating || ctx.cleanWaiters.length ? 1 : 0;
-    const have = activeCount + ctx.queue.length + ctx.pending.size + Math.max(incoming, activeCount ? 0 : 0);
-    const target = want + (incoming && !activeCount ? 0 : 0);
-    if (have >= target) return;
-    if (ctx.pending.size >= CFG.queueConcurrency) return;
-    if (ctx.nodes.has(slot) || ctx.pending.has(slot)) continue;
-    provisionSlot(ctx, slot);
-  }
-}
-
-async function provisionSlot(ctx, slot) {
-  if (ctx.stopping || ctx.pending.has(slot)) return;
-  ctx.pending.add(slot);
-  let keepRetrying = true;
-  try {
-    const usqueBin = await ensureUsque();
-    for (let attempt = 1; attempt <= CFG.queueRetries && !ctx.stopping; attempt++) {
-      const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-      let node = null;
-      try {
-        node = await spawnQueueNode(usqueBin, slot, id);
-        const duplicateIp =
-          ctx.spent.has(node.ip) ||
-          (ctx.active && ctx.active.ip === node.ip) ||
-          ctx.queue.some((n) => n.ip === node.ip) ||
-          ctx.retiring.some((n) => n.ip === node.ip) ||
-          ctx.nodes.has(slot);
-        if (duplicateIp) {
-          ctx.spent.add(node.ip);
-          routerLog(`slot ${slot} exit ${node.ip} already known; trying another identity`);
-          killNode(node);
-          node = null;
-          await sleep(300);
-          continue;
-        }
-        if (CFG.queueProbe) {
-          const verdict = await probeUpstream(node.port, CFG.probeTimeoutMs);
-          if (ctx.stopping) {
-            killNode(node);
-            return;
-          }
-          if (verdict === false) {
-            ctx.spent.add(node.ip);
-            if (ctx.spent.size > SPENT_LIMIT) {
-              const first = ctx.spent.values().next().value;
-              if (first) ctx.spent.delete(first);
-            }
-            routerLog(`slot ${slot} exit ${node.ip} spent; rotating identity`);
-            killNode(node);
-            node = null;
-            await sleep(800);
-            continue;
-          }
-          if (verdict !== true) {
-            routerLog(`slot ${slot} probe could not confirm ${node.ip}; rotating identity`);
-            killNode(node);
-            node = null;
-            await sleep(600);
-            continue;
-          }
-        }
-        enqueueCleanNode(ctx, node);
-        routerLog(
-          `slot ${slot} clean exit ${node.ip} ready (${CFG.queueProbe ? "probed" : "fresh"}); queue=${ctx.queue.length}/${CFG.queueSize}`,
-        );
-        persistRouter(ctx);
-        return;
-      } catch (e) {
-        if (node) killNode(node);
-        routerLog(`slot ${slot} provision attempt ${attempt}/${CFG.queueRetries} failed: ${e.message}`);
-        await sleep(800);
-      }
-    }
-    if (CFG.queueProbe) ctx.probeCooldownUntil = Date.now() + 30_000;
-    routerLog(`slot ${slot} provision cycle exhausted; retrying shortly`);
-  } finally {
-    ctx.pending.delete(slot);
-    if (keepRetrying && !ctx.stopping) {
-      const t = setTimeout(() => reconcileQueue(ctx), 2_500);
-      if (t.unref) t.unref();
-      reconcileQueue(ctx);
-    }
-  }
-}
-
-function startFrontProxy(ctx) {
-  const server = net.createServer((client) => {
+  proxyServer = net.createServer((client) => {
     client.on("error", () => {});
     client.pause();
-    const entry = { wake: null, timer: null, queued: false };
+    let attempt = 0;
     const connect = () => {
-      if (ctx.stopping) {
-        client.destroy();
-        return;
-      }
-      const node = ctx.active;
-      if (!node || node.killed || nodeExited(node)) {
-        if (!entry.queued) {
-          entry.queued = true;
-          entry.wake = connect;
-          entry.timer = setTimeout(() => {
-            removeFrontWaiter(ctx, entry);
-            try {
-              client.destroy();
-            } catch {}
-          }, CFG.queueWaitMs);
-          if (entry.timer.unref) entry.timer.unref();
-          ctx.frontWaiters.push(entry);
+      if (shuttingDown) return client.destroy();
+      const gen = active();
+      if (!gen || gen.killed || gen.exited()) {
+        if (ready && attempt++ > 20) {
+          client.destroy();
+          return;
         }
+        const timer = setTimeout(connect, 300);
+        if (timer.unref) timer.unref();
         return;
       }
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.timer = null;
-      entry.queued = false;
-      const backend = net.connect({ host: "127.0.0.1", port: node.port });
-      node.connections++;
+      const backend = net.connect({ host: "127.0.0.1", port: gen.port });
+      gen.connections++;
       let released = false;
-      let connected = false;
       const release = () => {
         if (released) return;
         released = true;
-        node.connections = Math.max(0, node.connections - 1);
+        gen.connections = Math.max(0, gen.connections - 1);
+        if (gen !== active() && gen.connections === 0) reapLater(gen, 3_000);
       };
       backend.once("error", () => {
         release();
-        if (!connected && !client.destroyed) {
-          // The exit died before this request was sent: queue the client and swap the route.
-          if (ctx.active === node) rotateActive(ctx).catch(() => {});
-          entry.queued = false;
-          connect();
-          return;
-        }
-        try {
-          client.destroy();
-        } catch {}
+        client.destroy();
       });
       backend.once("connect", () => {
-        connected = true;
-        try {
-          client.pipe(backend);
-          backend.pipe(client);
-          client.resume();
-        } catch {}
+        client.pipe(backend);
+        backend.pipe(client);
       });
       client.once("close", () => {
         release();
@@ -1645,16 +1484,115 @@ function startFrontProxy(ctx) {
         } catch {}
       });
     };
-    client.once("close", () => {
-      if (entry.queued) removeFrontWaiter(ctx, entry);
-    });
-    connect();
+    if (ready) connect();
+    else {
+      waiters.push(() => connect());
+      const timer = setTimeout(() => {
+        const at = waiters.indexOf(connect);
+        if (at !== -1) waiters.splice(at, 1);
+        client.destroy();
+      }, 120_000);
+      if (timer.unref) timer.unref();
+    }
   });
-  return server;
-}
 
-function startControlServer(ctx) {
-  const server = http.createServer(async (req, res) => {
+  const flushWaiters = () => {
+    for (const wake of waiters.splice(0)) {
+      try {
+        wake();
+      } catch {}
+    }
+  };
+
+  const ensureStandby = () => {
+    if (standby && !standby.killed && !standby.exited()) return Promise.resolve(standby);
+    if (standbyTask) return standbyTask;
+    standbyTask = (async () => {
+      const a = active();
+      try {
+        const gen = await startGen({ excludeIp: a?.ip ?? null });
+        if (standby && standby !== gen) killGen(standby);
+        standby = gen;
+        routerLog(`standby ready ${gen.ip} backend=${gen.port}`);
+        pruneRouteConfigs();
+        return gen;
+      } catch (e) {
+        lastError = `standby: ${e.message}`;
+        routerLog(`standby failed: ${e.message}`);
+        throw e;
+      } finally {
+        standbyTask = null;
+      }
+    })();
+    return standbyTask;
+  };
+
+  const rotate = () => {
+    if (rotating) return rotating;
+    rotating = (async () => {
+      const old = active();
+      let next = null;
+      if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
+        next = standby;
+        standby = null;
+      } else if (standbyTask) {
+        try {
+          await standbyTask;
+        } catch {}
+        if (standby && !standby.killed && !standby.exited() && (!old || standby.ip !== old.ip)) {
+          next = standby;
+          standby = null;
+        }
+      }
+      if (standby && standby !== next) {
+        killGen(standby);
+        standby = null;
+      }
+      if (!next) next = await startGen({ excludeIp: old?.ip ?? null });
+      gens.set(next.id, next);
+      activeId = next.id;
+      ready = true;
+      rotations++;
+      lastError = null;
+      persist();
+      if (old && old !== next) retire(old);
+      routerLog(`rotated ${old?.ip ?? "?"} -> ${next.ip} backend=${next.port}`);
+      flushWaiters();
+      ensureStandby().catch(() => {});
+      return { ok: true, ip: next.ip, prevIp: old?.ip ?? null, port: next.port, rotations };
+    })()
+      .catch((e) => {
+        lastError = e.message;
+        routerLog(`rotate failed: ${e.message}`);
+        throw e;
+      })
+      .finally(() => {
+        rotating = null;
+      });
+    return rotating;
+  };
+
+  const boot = async () => {
+    if (shuttingDown) return;
+    try {
+      const first = await startGen({ excludeIp: null });
+      gens.set(first.id, first);
+      activeId = first.id;
+      ready = true;
+      lastError = null;
+      persist();
+      routerLog(`router ready ip=${first.ip} warp=${first.warp} backend=${first.port} proxy=${proxyServer.address()?.port}`);
+      flushWaiters();
+      ensureStandby().catch(() => {});
+    } catch (e) {
+      lastError = `startup: ${e.message}`;
+      routerLog(`boot failed: ${e.message}`);
+      const timer = setTimeout(boot, 8_000);
+      if (timer.unref) timer.unref();
+    }
+  };
+
+  const controlServer = http.createServer(async (req, res) => {
     const send = (status, obj) => {
       const data = JSON.stringify(obj);
       res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
@@ -1663,39 +1601,34 @@ function startControlServer(ctx) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     try {
       if (req.method === "GET" && url.pathname === "/status") {
-        const a = ctx.active;
+        const a = active();
         return send(200, {
-          ready: Boolean(a && !a.killed && !nodeExited(a)),
+          ready: Boolean(ready && a && !a.killed && !a.exited()),
           ip: a?.ip ?? null,
           port: a?.port ?? null,
-          proxyPort: ctx.frontPort,
+          proxyPort: proxyServer.address()?.port ?? null,
           controlPort: CFG.controlPort,
           pid: process.pid,
           generation: a?.id ?? null,
-          rotations: ctx.rotations,
-          standby: ctx.queue.length > 0,
-          standbyIp: ctx.queue[0]?.ip ?? null,
-          queue: ctx.queue.map((n) => ({ slot: n.slot, port: n.port, ip: n.ip })),
-          queueSize: ctx.queue.length,
-          targetQueue: CFG.queueSize,
-          provisioning: ctx.pending.size,
-          starting: !a && !ctx.rotating,
-          rotating: Boolean(ctx.rotating),
-          lastError: ctx.lastError,
-          updatedAt: Date.now(),
+          standby: Boolean(standby && !standby.killed && !standby.exited()),
+          standbyIp: standby?.ip ?? null,
+          rotations,
+          starting: !ready && !rotating,
+          rotating: Boolean(rotating),
+          lastError,
         });
       }
       if (req.method === "POST" && url.pathname === "/rotate") {
         req.resume();
         try {
-          return send(200, await rotateActive(ctx));
+          return send(200, await rotate());
         } catch (e) {
           return send(500, { ok: false, error: e.message });
         }
       }
       if (req.method === "POST" && url.pathname === "/shutdown") {
         send(200, { ok: true });
-        shutdownRouter(ctx);
+        shutdown();
         return;
       }
       send(404, { error: "not found" });
@@ -1705,171 +1638,24 @@ function startControlServer(ctx) {
       } catch {}
     }
   });
-  return server;
-}
 
-function rotateActive(ctx) {
-  if (ctx.rotating) return ctx.rotating;
-  ctx.rotating = (async () => {
-    const old = ctx.active;
-    if (old) {
-      // Stop sending new connections to the spent exit immediately; in-flight streams keep draining.
-      ctx.active = null;
-      retireNode(ctx, old, "rotated");
-      persistRouter(ctx);
-      flushFrontWaiters(ctx);
-    }
-    routerLog(`rotation requested; active=${old?.ip ?? "?"} queue=${ctx.queue.length}`);
-    let next = null;
-    for (;;) {
-      try {
-        next = await waitCleanNode(ctx, CFG.queueWaitMs);
-      } catch (e) {
-        ctx.lastError = e.message;
-        routerLog(`rotation waiting for a clean exit: ${e.message}`);
-        throw e;
-      }
-      if (next && !nodeExited(next) && !next.killed) break;
-      if (next) {
-        killNode(next);
-        ctx.nodes.delete(next.slot);
-      }
-      next = null;
-    }
-    ctx.active = next;
-    next.status = "active";
-    ctx.rotations++;
-    ctx.lastError = null;
-    saveRoute(localProxyUrl(), next.ip);
-    recordReset();
-    persistRouter(ctx);
-    flushFrontWaiters(ctx);
-    reconcileQueue(ctx);
-    routerLog(`rotated ${old?.ip ?? "?"} -> ${next.ip} queue=${ctx.queue.length}/${CFG.queueSize}`);
-    return { ok: true, ip: next.ip, prevIp: old?.ip ?? null, port: next.port, rotations: ctx.rotations, queue: ctx.queue.length };
-  })()
-    .catch((e) => {
-      ctx.lastError = e.message;
-      throw e;
-    })
-    .finally(() => {
-      ctx.rotating = null;
-      reconcileQueue(ctx);
-    });
-  return ctx.rotating;
-}
-
-function shutdownRouter(ctx) {
-  if (ctx.stopping) return;
-  ctx.stopping = true;
-  try {
-    ctx.controlServer?.close();
-  } catch {}
-  try {
-    ctx.frontServer?.close();
-  } catch {}
-  for (const waiter of ctx.frontWaiters.splice(0)) {
-    if (waiter.timer) clearTimeout(waiter.timer);
-  }
-  for (const waiter of ctx.cleanWaiters.splice(0)) {
-    if (waiter.timer) clearTimeout(waiter.timer);
-  }
-  for (const node of [...ctx.nodes.values()]) killNode(node);
-  try {
-    writeJson(
-      ROUTER_STATE,
-      { version: 2, proxyPort: 0, controlPort: CFG.controlPort, active: null, queue: [], retiring: [], pid: 0, updatedAt: Date.now() },
-      0o600,
-    );
-  } catch {}
-  setTimeout(() => process.exit(0), 300);
-}
-
-function adoptSavedNodes(ctx) {
-  const saved = readJson(ROUTER_STATE, null);
-  if (!saved || saved.version !== 2) return;
-  const adopt = (rec, status) => {
-    if (!rec || typeof rec.slot !== "number" || !rec.port || !rec.ip) return null;
-    if (!rec.pid) return null;
+  function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const gen of gens.values()) killGen(gen);
+    if (standby) killGen(standby);
     try {
-      process.kill(rec.pid, 0);
-    } catch {
-      return null;
-    }
-    const node = {
-      id: `adopt-${rec.slot}-${rec.port}`,
-      slot: rec.slot,
-      port: rec.port,
-      cfgPath: rec.cfgPath || null,
-      pid: rec.pid,
-      proc: null,
-      exitedFlag: false,
-      exitInfo: "",
-      connections: 0,
-      startedAt: Date.now(),
-      ip: rec.ip,
-      warp: "on",
-      retiredAt: 0,
-      killed: false,
-      status,
-    };
-    ctx.nodes.set(node.slot, node);
-    return node;
-  };
-  const active = adopt(saved.active, "active");
-  if (active) ctx.active = active;
-  for (const rec of Array.isArray(saved.queue) ? saved.queue : []) {
-    const node = adopt(rec, "queued");
-    if (node) ctx.queue.push(node);
+      controlServer.close();
+    } catch {}
+    try {
+      proxyServer.close();
+    } catch {}
+    setTimeout(() => process.exit(0), 300);
   }
-  for (const rec of Array.isArray(saved.retiring) ? saved.retiring : []) {
-    if (rec?.pid) {
-      try {
-        process.kill(rec.pid, "SIGKILL");
-      } catch {}
-    }
-  }
-}
-
-async function cmdRouteServe() {
-  const existing = await routerStatus();
-  if (existing) return 0;
-  ensureDir(ROUTE_DIR);
-  ensureDir(QUEUE_DIR);
-  ensureDir(CFG.stateDir);
-  await ensureUsque();
-
-  const ctx = {
-    active: null,
-    queue: [],
-    retiring: [],
-    nodes: new Map(),
-    pending: new Set(),
-    spent: new Set(),
-    cleanWaiters: [],
-    frontWaiters: [],
-    frontPort: 0,
-    rotations: 0,
-    rotating: null,
-    lastError: null,
-    probeCooldownUntil: 0,
-    stopping: false,
-    frontServer: null,
-    controlServer: null,
-  };
-  adoptSavedNodes(ctx);
-  if (!ctx.active && ctx.queue.length) ctx.active = ctx.queue.shift();
-  if (ctx.active) {
-    ctx.active.status = "active";
-    saveRoute(localProxyUrl(), ctx.active.ip);
-  }
-
-  ctx.frontServer = startFrontProxy(ctx);
-  ctx.controlServer = startControlServer(ctx);
 
   await new Promise((resolve, reject) => {
-    ctx.controlServer.once("error", reject);
-    ctx.controlServer.listen(CFG.controlPort, "127.0.0.1", () => resolve());
+    controlServer.once("error", reject);
+    controlServer.listen(CFG.controlPort, "127.0.0.1", () => resolve());
   }).catch(async (e) => {
     if (e.code === "EADDRINUSE") {
       const st = await routerStatus();
@@ -1880,69 +1666,19 @@ async function cmdRouteServe() {
   });
 
   await new Promise((resolve, reject) => {
-    ctx.frontServer.once("error", (e) => {
+    proxyServer.once("error", (e) => {
       if (e.code === "EADDRINUSE") {
         routerLog(`proxy port ${CFG.warpPort} busy; using an ephemeral port`);
-        ctx.frontServer.listen(0, "127.0.0.1", () => resolve());
+        proxyServer.listen(0, "127.0.0.1", () => resolve());
       } else reject(e);
     });
-    ctx.frontServer.listen(CFG.warpPort, "127.0.0.1", () => resolve());
+    proxyServer.listen(CFG.warpPort, "127.0.0.1", () => resolve());
   });
-  ctx.frontPort = ctx.frontServer.address()?.port || CFG.warpPort;
-  persistRouter(ctx);
-  routerLog(
-    `queue router ready proxy=127.0.0.1:${ctx.frontPort} control=127.0.0.1:${CFG.controlPort} targetQueue=${CFG.queueSize} probe=${CFG.queueProbe ? "on" : "off"}`,
-  );
-  reconcileQueue(ctx);
 
-  const tick = setInterval(async () => {
-    if (ctx.stopping || ctx.ticking) return;
-    ctx.ticking = true;
-    try {
-      if (ctx.active && nodeExited(ctx.active)) {
-        const dead = ctx.active;
-        ctx.active = null;
-        routerLog(`active exit ${dead.ip || "?"} went down; switching to next clean exit`);
-        retireNode(ctx, dead, "exited");
-        persistRouter(ctx);
-        flushFrontWaiters(ctx);
-        rotateActive(ctx).catch(() => {});
-      }
-      if (!ctx.active && !ctx.rotating) {
-        const next = takeCleanNode(ctx);
-        if (next) activateNode(ctx, next, { initial: true });
-      }
-      for (const node of [...ctx.queue]) {
-        if (!nodeExited(node)) continue;
-        killNode(node);
-        ctx.nodes.delete(node.slot);
-        const at = ctx.queue.indexOf(node);
-        if (at !== -1) ctx.queue.splice(at, 1);
-        routerLog(`queued exit ${node.ip || "?"} went down; dropping`);
-        persistRouter(ctx);
-      }
-      for (const node of [...ctx.retiring]) {
-        const age = Date.now() - (node.retiredAt || 0);
-        if (nodeExited(node) || node.connections === 0 || age > CFG.queueDrainMs) {
-          killNode(node);
-          ctx.nodes.delete(node.slot);
-          const at = ctx.retiring.indexOf(node);
-          if (at !== -1) ctx.retiring.splice(at, 1);
-          routerLog(`reaped ${node.ip || "?"} slot ${node.slot} conns=${node.connections} age=${Math.round(age / 1000)}s`);
-          persistRouter(ctx);
-        }
-      }
-      reconcileQueue(ctx);
-    } catch (e) {
-      routerLog(`tick error: ${e.message}`);
-    } finally {
-      ctx.ticking = false;
-    }
-  }, 2_000);
-  if (tick.unref) tick.unref();
-
-  process.on("SIGTERM", () => shutdownRouter(ctx));
-  process.on("SIGINT", () => shutdownRouter(ctx));
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  persist();
+  boot();
   await new Promise(() => {});
   return 0;
 }
@@ -2286,7 +2022,7 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     if (rootless) {
       step("rotate", "switching to a fresh exit route");
       try {
-        const res = await controlRequest("POST", "/rotate", Math.max(600_000, CFG.queueWaitMs + 60_000));
+        const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
         if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "rotation returned no exit address");
         after = res.ip;
         info(`new exit ${after}`);
@@ -2357,7 +2093,7 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     }
 
     let verdict = null;
-    if (!cold && !rootless) {
+    if (!cold) {
       info(`probing quota with ${CFG.model}`);
       step("verify", `probing quota with ${CFG.model}`);
       verdict = await confirmUsage(route);
@@ -2375,6 +2111,7 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     clearFailure();
     saveRoute(rootless ? localProxyUrl() : route, after);
     saveState({ lastOkAt: Date.now(), lastIp: after });
+    recordReset();
     return { ok: true, verified: verdict === true, proxy: rootless ? localProxyUrl() : route, ip: after, before };
   } finally {
     releaseLock();
@@ -2573,13 +2310,14 @@ async function cmdRoute(argv) {
     return 1;
   }
   try {
-    const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000), waitReady: false });
+    const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000) });
     const before = st?.ip ?? null;
-    const res = await controlRequest("POST", "/rotate", Math.max(600_000, CFG.queueWaitMs + 60_000));
+    const res = await controlRequest("POST", "/rotate", Math.max(180_000, CFG.waitMs + 60_000));
     if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "route rotation failed");
     clearFailure();
     saveRoute(localProxyUrl(), res.ip);
     saveState({ lastOkAt: Date.now(), lastIp: res.ip });
+    recordReset();
     if (!quiet) console.log(`route rotated ${before ?? "?"} -> ${res.ip}`);
     return 0;
   } catch (e) {
@@ -2870,7 +2608,6 @@ function cmdEnv(argv) {
     `export NO_PROXY=${noProxy}`,
     `export no_proxy=${noProxy}`,
     `export ZENDU_WARP_PORT=${routerProxyPort()}`,
-    `export ZENDU_CONTROL_PORT=${CFG.controlPort}`,
     `export ZENDUCODE_MODEL=${CFG.model}`,
     `export OPENCODE_SERVER_PASSWORD=${CFG.password}`,
   ];
@@ -2953,7 +2690,7 @@ function cmdHelp() {
   zenducode probe                 is the quota alive right now
   zenducode doctor                full health table
   zenducode settings [key ...]    auto-prompt, theme, model, reset policy
-  zenducode jailbreak <cmd>       on|off|preset|extra|edit|show
+  zenducode jailbreak <cmd>       on|off|preset|extra|reset|apply|edit|show
   zenducode theme [name]          read / set the CLI theme
   zenducode install [--force]     write prompts, slash commands, and configs
   zenducode logo                  print the banner
@@ -2969,9 +2706,12 @@ function cmdHelp() {
 in the TUI / web chat:
   /reset                          hot reset, session and tunnel stay up
   /zreset                         same reset, alias
-  /zenducode:settings [setting]   tune the agent prompt, theme, reset policy
-  /zenducode:settings jailbreak off
-  /zenducode:settings preset lite
+  /jailbreak                      show auto-jailbreak state and prompt info
+  /jailbreak on|off               toggle auto-jailbreak
+  /jailbreak preset full|lite     switch the built-in prompt
+  /jailbreak extra <text>         append custom instructions (clear removes)
+  /jailbreak reset                restore default full prompt, on, no extra
+  /zenducode:settings [setting]   tune theme, model, reset policy
   /zenducode:settings theme orng dark`);
   return 0;
 }
