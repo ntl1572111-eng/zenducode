@@ -17,17 +17,16 @@ The installer writes:
 
 | What | Where (user install) | Where (root install) |
 | --- | --- | --- |
-| engine | `~/.local/lib/zenducode/bin/zenducode` | `/opt/zenducode/bin/zenducode` |
-| helper | `~/.local/lib/zenducode/zenducode.mjs` | `/usr/local/lib/zenducode/zenducode.mjs` |
-| API module | `~/.local/lib/zenducode/zenducode-api.mjs` | `/usr/local/lib/zenducode/zenducode-api.mjs` |
+| executable (engine + router + API + helpers) | `~/.local/lib/zenducode/bin/zenducode` | `/opt/zenducode/bin/zenducode` |
 | wrapper | `~/.local/bin/zenducode` | `/usr/local/bin/zenducode` |
 | config | `~/.config/zenducode/zenducode.env` | `/etc/zenducode/zenducode.env` |
 | state | `~/.local/state/zenducode` | `/var/lib/zenducode` |
 
-If Node.js 18+ is missing, the installer downloads a user-local Node.js into
-`~/.local/lib/zenducode/node` — no package manager, no sudo. At the end it warms the rootless
-router, which downloads the userspace `usque` WARP client into
-`<state>/bin/usque` (no kernel module, no system service, no `warp-cli`).
+The executable is self-contained: the engine, the rootless `usque` route router, the
+OpenAI/Anthropic API server, the watcher and all host helpers live inside it. No Node.js is
+required on the host. At the end the installer warms the rootless router, which downloads the
+userspace `usque` WARP client into `<state>/bin/usque` (no kernel module, no system service, no
+`warp-cli`).
 
 Use `--with-service` as root if you also want systemd units (`zenducode-router`,
 `zenducode-api`, `zenducode-web`, `zenducode-watch`, `zenducode-service`). The legacy system
@@ -45,10 +44,10 @@ Windows x64, no administrator rights:
 irm https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.ps1 | iex
 ```
 
-The PowerShell installer puts everything under `%LOCALAPPDATA%\zenducode` (engine, helpers,
-state, `usque.exe`) and `%APPDATA%\zenducode` (config), writes `zenducode.cmd`, and adds only
-that user folder to your **user** PATH. It never touches the machine PATH, services, drivers, or
-Program Files. If Node.js 18+ is missing it downloads a user-local Node.js zip.
+The PowerShell installer puts everything under `%LOCALAPPDATA%\zenducode` (the single
+`zenducode.exe`, state, `usque.exe`) and `%APPDATA%\zenducode` (config), writes `zenducode.cmd`,
+and adds only that user folder to your **user** PATH. It never touches the machine PATH,
+services, drivers, or Program Files. No Node.js is required.
 
 ```powershell
 zenducode
@@ -61,7 +60,7 @@ release feed is not used.
 ## Requirements
 
 - Linux **x86_64** or **aarch64**, or Windows **x64** (the installer picks the matching engine)
-- Node.js 18+ (user-local copy installed automatically if missing)
+- No runtime dependencies (the executable embeds Node runtime, router, API and helpers)
 - Outbound HTTPS to `github.com`, `opencode.ai` and Cloudflare WARP endpoints
 - No root on Linux, no administrator rights on Windows, for anything in the default install
 
@@ -98,7 +97,7 @@ The verified default full and lite prompts ship inside the helper and are mirror
 
 ## Rootless exit router
 
-`zenducode route-ensure` starts a small Node.js TCP dispatcher on `127.0.0.1:40000` plus an HTTP
+`zenducode route-ensure` starts a small TCP dispatcher on `127.0.0.1:40000` plus an HTTP
 control endpoint on `127.0.0.1:40001`. Behind it is a FIFO queue of clean `usque` (userspace
 MASQUE/WARP) identities on private loopback ports, provisioned and replenished continuously in
 the background (`ZENDU_QUEUE_SIZE` standbys, `ZENDU_QUEUE_CONCURRENCY` at a time). No root, no

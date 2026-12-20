@@ -14,11 +14,13 @@ import { spawn } from "node:child_process"
  * between concurrent callers, and keeps a short cooldown so a burst of failures does not rotate
  * the route once per caller.
  */
-const COMMAND = process.env.ZENDU_ROUTE_CMD ?? "/usr/local/bin/zenducode"
+// Read the route command at call time: the embedded executable sets these right before the
+// engine starts, which is after this module is first imported.
+const routeCommand = () => process.env.ZENDU_ROUTE_CMD ?? "/usr/local/bin/zenducode"
 // Windows has no shell wrapper in the spawn path: run the helper script with this same Node
 // binary instead, so paths with spaces and the .cmd indirection never matter.
-const SCRIPT = process.env.ZENDU_ROUTE_SCRIPT ?? ""
-const ARGS = (process.env.ZENDU_ROUTE_ARGS ?? "route --quiet").split(/\s+/).filter(Boolean)
+const routeScript = () => process.env.ZENDU_ROUTE_SCRIPT ?? ""
+const routeArgs = () => (process.env.ZENDU_ROUTE_ARGS ?? "route --quiet").split(/\s+/).filter(Boolean)
 const TIMEOUT_MS = Number(process.env.ZENDU_ROUTE_TIMEOUT_MS ?? 600_000)
 const COOLDOWN_MS = Number(process.env.ZENDU_ROUTE_COOLDOWN_MS ?? 1_000)
 // Parallel callers that arrive while a rotation runs share it through `inflight`. This gap only
@@ -58,7 +60,9 @@ const run = () =>
       clearTimeout(timer)
       resolve(value)
     }
-    const child = spawn(SCRIPT ? process.execPath : COMMAND, SCRIPT ? [SCRIPT, ...ARGS] : ARGS, {
+    const script = routeScript()
+    const args = routeArgs()
+    const child = spawn(script ? process.execPath : routeCommand(), script ? [script, ...args] : args, {
       stdio: "ignore",
       windowsHide: true,
     })

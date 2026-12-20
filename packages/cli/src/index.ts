@@ -35,6 +35,14 @@ process.env.no_proxy = noProxy
 // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
 delete process.env.OSC7577_TOKEN
 
+// Control-plane commands (route, api, status, ...) live in the embedded helper module. They run
+// before the engine starts so a single executable serves the whole host surface.
+{
+  const { maybeRunHelper } = await import("./zendu/entry")
+  const zenduExit = await maybeRunHelper(process.argv.slice(2))
+  if (zenduExit !== undefined) process.exit(zenduExit)
+}
+
 ensurePluginRuntime()
 
 if (process.env.OPENCODE_SSH_ASKPASS_PORT) {

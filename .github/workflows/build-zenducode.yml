@@ -153,7 +153,14 @@ jobs:
 
       - name: Smoke test linux x64
         if: steps.gate.outputs.run == 'true' && matrix.target == 'linux-x64'
-        run: ./zenducode-linux-x64 --version
+        run: |
+          set -eu
+          ./zenducode-linux-x64 --version
+          out="$(ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 env)"
+          echo "$out"
+          echo "$out" | grep -q 'HTTP_PROXY=http://127.0.0.1:40000'
+          ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 api --help | grep -q '/v1/messages'
+          ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 help | grep -q 'zenducode api' 
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true'
@@ -181,6 +188,17 @@ jobs:
           if (-not $exe) { throw "no exe artifact" }
           & $exe.FullName --version
           if ($LASTEXITCODE -ne 0) { throw "exe exited $LASTEXITCODE" }
+          $empty = Join-Path $env:TEMP "zenducode-empty.env"
+          Set-Content -Path $empty -Value ""
+          $env:ZENDUCODE_ENV = $empty
+          $out = & $exe.FullName env
+          if ($LASTEXITCODE -ne 0) { throw "env exited $LASTEXITCODE" }
+          $text = ($out -join "`n")
+          Write-Host $text
+          if ($text -notmatch 'HTTP_PROXY=http://127.0.0.1:40000') { throw "env output missing proxy" }
+          $help = & $exe.FullName api --help
+          if ($LASTEXITCODE -ne 0) { throw "api --help exited $LASTEXITCODE" }
+          if (($help -join "`n") -notmatch '/v1/messages') { throw "api help missing anthropic endpoint" }
 
   publish:
     needs: [build, smoke-windows]

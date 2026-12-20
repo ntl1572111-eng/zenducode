@@ -331,3 +331,26 @@ This box has a fresh network identity and is the right place to close the remain
   Anthropic `/v1/messages` both survive a 429 + one route rotation and return complete responses.
   Latest `zenducode-linux-x64` release asset matches its `.sha256` and contains the embedded web
   archive; x64 execution smoke runs in CI on the ubuntu x64 runner.
+
+## 12. Control plane embedded in the executable (2026-12-20)
+
+- `zenducode.mjs` and `zenducode-api.mjs` moved into `packages/cli/src/zendu/helper.mjs` and
+  `packages/cli/src/zendu/api.mjs`. `packages/cli/src/zendu/entry.ts` intercepts helper/control
+  commands (`route*`, `api`, `status`, `ip`, `doctor`, `reset`, `web`, `watch`, `pair`, `service`,
+  ...) in `packages/cli/src/index.ts` before the engine Effect runtime starts, and for engine
+  commands that talk to the model it applies the route env and starts the router in the
+  background (`prepareEngine`, `waitReady: false`).
+- Embedded children (`route-serve`, `reset --detach`, `api`, `web`) spawn `process.execPath`
+  itself, so a single binary is the whole host surface. `ZENDU_ROUTE_CMD` defaults to the exe and
+  `route-rotate.ts` now reads the route command env at call time. `api <flags>` starts the API
+  server; `api <operation>` stays the engine's raw API command.
+- Fixes while embedding: shared `ensureUsque` download promise (cold-start slot race),
+  `cmdWeb` process fallback when no systemd unit exists, `route-serve` binds immediately and
+  provisions in background, `route-ensure --no-wait`, API follows router ports reported by
+  `/status`, API rotate timeout 660s.
+- `install.sh` / `install.ps1` are exe-only (no Node.js download, no helper files,
+  `zenducode-win-wrapper.mjs` removed). Wrapper only loads the env file and execs the engine.
+- Verified with a local Bun-compiled binary: `env`, `api --help`, `run` env injection,
+  background router fill (queue=2), `status`, `route --quiet`, `route-stop`, and API
+  models/OpenAI/Anthropic/429-rotate against a mock upstream. Router queue/rotate/kill-usque
+  behavior re-verified on the box with real `usque`.

@@ -3,20 +3,18 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/ntl1572111-eng/zenducode/main/install.sh | bash
 #
-# Installs the engine binary, the `zenducode` wrapper, the helpers (zenducode.mjs and
-# zenducode-api.mjs), the config file, and warms the rootless exit router. Runs entirely as the
-# current user: everything lands under ~/.local and ~/.config. The rootless router uses a
-# userspace WARP client (usque) downloaded into the user state dir on first run, so no system
-# packages, no kernel modules, no sudo.
+# Installs the single self-contained engine executable (it embeds the route router, the API
+# server and the host helpers), the `zenducode` wrapper, the config file, and warms the rootless
+# exit router. Runs entirely as the current user: everything lands under ~/.local and ~/.config.
+# The rootless router uses a userspace WARP client (usque) downloaded into the user state dir on
+# first run, so no system packages, no kernel modules, no Node.js, no sudo.
 #
 # Flags (when running the file directly):
 #   --tag <tag>          release tag with the engine assets     (default: v1.1)
-#   --ref <git-ref>      git ref for the helper scripts         (default: main)
-#   --local <path>       use a local engine binary instead of downloading
+# #   --local <path>       use a local engine binary instead of downloading
 #   --token <pat>        GitHub token for a private repo (or set GH_TOKEN / ZENDUCODE_TOKEN)
 #   --dir <path>         engine install directory
-#   --lib-dir <path>     helper install directory
-#   --wrapper <path>     wrapper path
+# #   --wrapper <path>     wrapper path
 #   --env-dir <path>     config directory
 #   --state-dir <path>   state directory (router state, usque, logs)
 #   --with-service       install/enable systemd units (root only)
@@ -27,7 +25,6 @@ set -euo pipefail
 
 REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
 TAG="${ZENDUCODE_TAG:-v1.1}"
-REF="${ZENDUCODE_REF:-main}"
 TOKEN="${GH_TOKEN:-${ZENDUCODE_TOKEN:-}}"
 LOCAL_BINARY=""
 WANT_SERVICE=0
@@ -37,18 +34,16 @@ WANT_WARM=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="$2"; shift 2 ;;
-    --ref) REF="$2"; shift 2 ;;
     --local) LOCAL_BINARY="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
     --dir) INSTALL_DIR="$2"; shift 2 ;;
-    --lib-dir) LIB_DIR="$2"; shift 2 ;;
     --wrapper) WRAPPER="$2"; shift 2 ;;
     --env-dir) ENV_DIR="$2"; shift 2 ;;
     --state-dir) STATE_DIR="$2"; shift 2 ;;
     --with-service) WANT_SERVICE=1; shift ;;
     --with-warp-cli) WANT_WARP_CLI=1; shift ;;
     --no-warm) WANT_WARM=0; shift ;;
-    --help|-h) sed -n '2,24p' "$0"; exit 0 ;;
+    --help|-h) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
@@ -71,13 +66,11 @@ XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
 if [ "$IS_ROOT" -eq 1 ]; then
   : "${INSTALL_DIR:=${ZENDUCODE_DIR:-/opt/zenducode/bin}}"
-  : "${LIB_DIR:=${ZENDUCODE_LIB_DIR:-/usr/local/lib/zenducode}}"
   : "${WRAPPER:=${ZENDUCODE_WRAPPER:-/usr/local/bin/zenducode}}"
   : "${ENV_DIR:=${ZENDUCODE_ENV_DIR:-/etc/zenducode}}"
   : "${STATE_DIR:=${ZENDUCODE_STATE_DIR:-/var/lib/zenducode}}"
 else
   : "${INSTALL_DIR:=${ZENDUCODE_DIR:-$HOME/.local/lib/zenducode/bin}}"
-  : "${LIB_DIR:=${ZENDUCODE_LIB_DIR:-$HOME/.local/lib/zenducode}}"
   : "${WRAPPER:=${ZENDUCODE_WRAPPER:-$HOME/.local/bin/zenducode}}"
   : "${ENV_DIR:=${ZENDUCODE_ENV_DIR:-$XDG_CONFIG/zenducode}}"
   : "${STATE_DIR:=${ZENDUCODE_STATE_DIR:-$XDG_STATE/zenducode}}"
@@ -89,32 +82,9 @@ PROXY="http://127.0.0.1:$WARP_PORT"
 # ---------------------------------------------------------------- dependencies
 
 say "checking dependencies"
-for tool in curl tar; do
+for tool in curl tar awk; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
-
-node_ok() {
-  command -v node >/dev/null 2>&1 || return 1
-  local major
-  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-  [ "${major:-0}" -ge 18 ]
-}
-
-NODE_BIN=""
-if node_ok; then
-  NODE_BIN="$(command -v node)"
-else
-  say "node 18+ not found, installing a user-local copy"
-  NODE_VER="v22.14.0"
-  mkdir -p "$LIB_DIR/node/bin"
-  NODE_URL="https://nodejs.org/dist/$NODE_VER/node-$NODE_VER-linux-$NODE_ARCH.tar.gz"
-  curl -fL --retry 3 -o "$LIB_DIR/node/node.tar.gz" "$NODE_URL" || die "could not download Node.js; install Node.js 18+ and rerun"
-  tar -xzf "$LIB_DIR/node/node.tar.gz" -C "$LIB_DIR/node" --strip-components=1 || die "could not extract Node.js"
-  rm -f "$LIB_DIR/node/node.tar.gz"
-  NODE_BIN="$LIB_DIR/node/bin/node"
-  "$NODE_BIN" -v >/dev/null 2>&1 || die "user-local Node.js did not run"
-fi
-say "node $( "$NODE_BIN" -v ) at $NODE_BIN"
 
 if [ "$WANT_SERVICE" -eq 1 ] && [ "$IS_ROOT" -ne 1 ]; then
   die "--with-service needs root; omit it for the rootless install"
@@ -139,7 +109,7 @@ api() {
 fetch_release_asset() {
   local id=""
   id="$(api "https://api.github.com/repos/$REPO/releases/tags/$TAG" 2>/dev/null \
-    | "$NODE_BIN" -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s).assets.find(x=>x.name===process.argv[1]);if(a)process.stdout.write(String(a.id))}catch{}})' "$ASSET" || true)"
+    | awk -v name="$ASSET" 'match($0, /"id": *[0-9]+/) { id = substr($0, RSTART + 5, RLENGTH - 5); gsub(/[^0-9]/, "", id) } index($0, "\"name\": \"" name "\"") { print id; exit }' || true)"
   say "downloading $ASSET (release $TAG)"
   if [ -n "$id" ]; then
     if [ -n "$TOKEN" ]; then
@@ -159,34 +129,6 @@ fetch_release_asset() {
   fi
 }
 
-fetch_helper() {
-  local name="$1"
-  say "downloading $name"
-  if [ -n "$TOKEN" ]; then
-    curl -fsSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github.raw" \
-      -o "$TMP/$name" "https://api.github.com/repos/$REPO/contents/$name?ref=$REF"
-  else
-    curl -fsSL -o "$TMP/$name" "https://raw.githubusercontent.com/$REPO/$REF/$name"
-  fi
-  "$NODE_BIN" --check "$TMP/$name" >/dev/null || die "downloaded $name is not valid JS"
-}
-
-local_helper() {
-  local name="$1"
-  for cand in \
-    "$(dirname "$LOCAL_BINARY")/../../$name" \
-    "$(dirname "$LOCAL_BINARY")/../$name" \
-    "$(dirname "$LOCAL_BINARY")/$name" \
-    "./$name" \
-    "$(dirname "$0")/$name"; do
-    if [ -f "$cand" ]; then
-      cp "$cand" "$TMP/$name"
-      return 0
-    fi
-  done
-  return 1
-}
-
 if [ -n "$LOCAL_BINARY" ]; then
   say "using local binary $LOCAL_BINARY"
   [ -f "$LOCAL_BINARY" ] || die "no such file: $LOCAL_BINARY"
@@ -197,14 +139,6 @@ fi
 
 [ -s "$TMP/$ASSET" ] || die "engine download is empty"
 head -c 4 "$TMP/$ASSET" | od -An -c | grep -q 'E   L   F' || die "engine is not an ELF binary"
-
-for helper in zenducode.mjs zenducode-api.mjs; do
-  if [ -n "$LOCAL_BINARY" ] && local_helper "$helper"; then
-    "$NODE_BIN" --check "$TMP/$helper" >/dev/null || die "local $helper is not valid JS"
-  else
-    fetch_helper "$helper"
-  fi
-done
 
 # -------------------------------------------------------------------- install
 
@@ -217,26 +151,16 @@ if [ -f "$INSTALL_DIR/zenducode" ]; then
 fi
 install -m 0755 "$TMP/$ASSET" "$INSTALL_DIR/zenducode"
 
-say "installing helpers to $LIB_DIR"
-mkdir -p "$LIB_DIR"
-install -m 0644 "$TMP/zenducode.mjs" "$LIB_DIR/zenducode.mjs"
-install -m 0644 "$TMP/zenducode-api.mjs" "$LIB_DIR/zenducode-api.mjs"
-
 say "writing wrapper $WRAPPER"
 mkdir -p "$(dirname "$WRAPPER")"
 cat > "$TMP/wrapper" <<'WRAPPER_EOF'
 #!/usr/bin/env bash
-# ZenduCode entry point. Rootless: lives in ~/.local/bin, state in ~/.local/state/zenducode.
-#   zenducode reset|route|route-ensure|route-stop|status|ip|doctor|api|settings|...  -> CLI helper
-#   zenducode run|mini|serve|...  or no argument                                     -> engine
+# ZenduCode entry point. One self-contained executable: engine, route router, API server and
+# host helpers are all inside it. Rootless: lives in ~/.local/bin, state in ~/.local/state/zenducode.
 set -u
 
-LIB="${ZENDUCODE_LIB:-@LIB@}"
 ENV_FILE="${ZENDUCODE_ENV:-@ENV_FILE@}"
-NODE="${ZENDUCODE_NODE:-@NODE@}"
-[ -x "$NODE" ] || NODE="$(command -v node 2>/dev/null || echo node)"
 ENGINE="${ZENDU_ENGINE:-@ENGINE@}"
-MODEL="${ZENDU_MODEL:-opencode/deepseek-v4.1-flash-free}"
 
 if [ -f "$ENV_FILE" ]; then
   # The file supplies defaults. Anything already in the environment is a deliberate override for
@@ -255,73 +179,9 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 export ZENDUCODE_ENV="$ENV_FILE"
-WRAPPER_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-export ZENDU_ROUTE_CMD="${ZENDU_ROUTE_CMD:-$WRAPPER_SELF}"
-export ZENDUCODE_NODE="${ZENDUCODE_NODE:-$NODE}"
-
-apply_route() {
-  local out
-  out="$("$NODE" "$LIB" env 2>/dev/null)" || return 0
-  eval "$out"
-}
-
-pin_model() {
-  local -a rest=()
-  local skip=0 arg
-  for arg in "$@"; do
-    if [ "$skip" = 1 ]; then skip=0; continue; fi
-    case "$arg" in
-      --model=*|-m=*) continue ;;
-      --model|-m) skip=1; continue ;;
-    esac
-    rest+=("$arg")
-  done
-  printf '%s\0' "${rest[@]}"
-}
-
-show_logo() {
-  [ -n "${ZENDU_NO_BANNER:-}" ] && return 0
-  [ -t 1 ] || return 0
-  "$NODE" "$LIB" logo --tui >&2 || true
-}
-
-sync_prompt() {
-  "$NODE" "$LIB" jailbreak sync --quiet >/dev/null 2>&1 || true
-}
-
-cmd="${1:-}"
-
-case "$cmd" in
-  reset|route|route-ensure|ensure-route|route-stop|route-serve|api|status|ip|probe|doctor|warp|tunnel|web|watch|history|clean|env|settings|jailbreak|prompt|theme|install|logo|banner|help|version|--help|-h|--version|-v|service)
-    exec "$NODE" "$LIB" "$@"
-    ;;
-  pair)
-    shift
-    exec "$NODE" "$LIB" pair "$@"
-    ;;
-  run|mini)
-    shift
-    sync_prompt
-    apply_route
-    mapfile -d '' -t args < <(pin_model "$@")
-    exec "$ENGINE" "$cmd" --model "$MODEL" "${args[@]}"
-    ;;
-  "")
-    sync_prompt
-    apply_route
-    show_logo
-    exec "$ENGINE"
-    ;;
-  *)
-    sync_prompt
-    apply_route
-    exec "$ENGINE" "$@"
-    ;;
-esac
+exec "$ENGINE" "$@"
 WRAPPER_EOF
-sed -e "s|@LIB@|$LIB_DIR/zenducode.mjs|g" \
-    -e "s|@ENV_FILE@|$ENV_FILE|g" \
-    -e "s|@NODE@|$NODE_BIN|g" \
+sed -e "s|@ENV_FILE@|$ENV_FILE|g" \
     -e "s|@ENGINE@|$INSTALL_DIR/zenducode|g" \
     "$TMP/wrapper" > "$WRAPPER"
 chmod 0755 "$WRAPPER"
@@ -370,9 +230,6 @@ ENV_EOF
   chmod 0600 "$ENV_FILE"
 fi
 mkdir -p "$STATE_DIR" "$(dirname "$WRAPPER")"
-
-say "installing prompts and slash commands"
-"$WRAPPER" install --force || warn "could not write prompts; run: zenducode install"
 
 # ------------------------------------------------------- optional legacy warp
 
@@ -550,6 +407,9 @@ UNIT_SERVICE
   systemctl enable zenducode-router zenducode-api zenducode-web zenducode-watch zenducode-service >/dev/null 2>&1 || true
 fi
 
+say "installing prompts and slash commands"
+"$WRAPPER" install --force || warn "could not write prompts; run: zenducode install"
+
 # --------------------------------------------------------------------- warm
 
 if [ "$WANT_WARM" -eq 1 ]; then
@@ -564,8 +424,6 @@ say "verifying"
 printf '\n'
 "$WRAPPER" --version
 [ -x "$INSTALL_DIR/zenducode" ] && say "engine  $INSTALL_DIR/zenducode"
-say "helper  $LIB_DIR/zenducode.mjs"
-say "api     $LIB_DIR/zenducode-api.mjs"
 say "wrapper $WRAPPER"
 say "config  $ENV_FILE"
 say "state   $STATE_DIR"
