@@ -1905,8 +1905,8 @@ async function provisionSlot(ctx, slot) {
         await sleep(800);
       }
     }
-    if (CFG.queueProbe) {
-      ctx.probeCooldownUntil = Math.max(ctx.probeCooldownUntil || 0, Date.now() + 30_000);
+    if (CFG.queueProbe && !(ctx.probeCooldownUntil > Date.now())) {
+      ctx.probeCooldownUntil = Date.now() + 30_000;
     }
     routerLog(`slot ${slot} provision cycle exhausted; retrying shortly`);
   } finally {
