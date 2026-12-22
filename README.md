@@ -74,8 +74,9 @@ release feed is not used.
 | `zenducode route-ensure` | start (or wait for) the rootless exit router |
 | `zenducode route-stop` | stop the rootless exit router |
 | `zenducode route --quiet` | rotate to a fresh exit, nothing else touched |
-| `zenducode reset --force-rotate` | rotate the exit now |
-| `zenducode reset --force-rotate --progress` | same, one line per step |
+| `zenducode reset --force\|--force-rotate` | rotate the exit now, breaking any stale/corrupt reset lock |
+| `zenducode reset --force --progress` | same, one line per step |
+| `zenducode quota` | send a 1-token completion through the active route; reports alive/dry + retry-after |
 | `zenducode status` | engine, route, router, tunnel, reset budget |
 | `zenducode doctor` | checks, `ok` or the reason |
 | `zenducode ip` | current exit address |
@@ -111,11 +112,18 @@ kernel modules, no system packages; `usque` downloads into `<state>/bin` on firs
 - If the queue is empty, new connections wait on the front port instead of failing; they are
   released the moment a clean exit becomes ready. No 503s, no dropped requests.
 - Each queued identity is verified fresh: its own usque registration, `warp=on` via
-  `/cdn-cgi/trace`, and an exit IP not seen in the spent/active/queued sets. Set
-  `ZENDU_QUEUE_PROBE=1` to additionally spend a one-token completion per candidate (costs quota).
+  `/cdn-cgi/trace`, an exit IP not seen in the spent/active/queued sets, and (with
+  `ZENDU_QUEUE_PROBE=1`, the default) a one-token upstream completion that confirms the free
+  quota is alive on that exit before it enters the queue. Set `ZENDU_QUEUE_PROBE=0` for
+  trace-only verification.
+- The router tracks quota state reported by queue probes, rotation probes, the API and the CLI:
+  `alive`/`dry`, `retryAfter`, `until`, `dryStreak`. After repeated dry probes it pauses new
+  identity provisioning until a bounded recheck (`ZENDU_QUOTA_RECHECK_MS`), instead of burning
+  identities against a dry free tier. Stale standby exits are re-probed before activation.
 - The router state is `<state>/router.json`, logs in `<state>/router.log`, slot configs in
   `<state>/queue/slot-*/config-*.json` (pruned to the newest two per slot).
-- Control API: `GET /status`, `POST /rotate`, `POST /shutdown` on `127.0.0.1:40001`.
+- Control API: `GET /status` (includes live quota state), `POST /rotate` (optional
+  `?timeoutMs=`), `POST /quota`, `POST /shutdown` on `127.0.0.1:40001`.
 
 Rotation is silent. When the engine's model call hits the quota line it rotates, waits a short
 settle, and sends the same call again on the fresh exit — no toast, no retry row, no failure text
@@ -129,7 +137,9 @@ zenducode api --port 4100 --api-key sk-local
 ```
 
 Flags: `--host`, `--port`, `--model`, `--api-key`. Environment: `ZENDU_API_HOST`,
-`ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 100).
+`ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 1000),
+`ZENDU_API_DRY_WAIT` (default on; set `0` to surface quota errors instead of holding),
+`ZENDU_API_DRY_WAIT_MAX_S` (default 7200).
 
 OpenAI-compatible:
 
@@ -144,8 +154,12 @@ Anthropic / Claude Code compatible:
 
 Any client model name is mapped to the pinned default
 `opencode/deepseek-v4.1-flash-free` (override with `--model`). Requests ride the same router
-proxy; on a quota reply the server rotates the router and retries the upstream call, keeping the
-client's connection open.
+proxy; on a quota reply the server reports the dry state + `retry-after` to the router, rotates,
+and retries the upstream call, keeping the client's connection open. When the whole pool is dry
+or no clean standby is ready, it holds the request until the quota window elapses (or the router
+reports an alive exit), then rotates to a freshly verified exit and retries. A client disconnect
+aborts the wait. A successful 200 reports quota `alive` back to the router. Quota errors are
+never surfaced while dry-wait is enabled; non-quota upstream errors pass through unchanged.
 
 Claude Code:
 
@@ -169,9 +183,10 @@ keeps the tunnel: it rotates via the router, verifies the exit address changed t
 and records the reset.
 
 ```bash
-zenducode reset --force-rotate            # rotate regardless of the quota check
-zenducode reset --force-rotate --cold     # also stop running engines first
-zenducode reset --force-rotate --detach   # background it, keep the session up
+zenducode reset --force                   # rotate regardless of the quota check (alias: --force-rotate)
+zenducode reset --force --cold            # also stop running engines first
+zenducode reset --force --detach          # background it, keep the session up
+zenducode quota                           # check quota state through the active exit
 ```
 
 Check the route:
@@ -180,7 +195,12 @@ Check the route:
 zenducode env | grep -i proxy       # must show http://127.0.0.1:40000
 curl -x http://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep warp=on
 curl -s http://127.0.0.1:40001/status
+zenducode doctor
 ```
+
+`reset --force` / `-f` breaks a stale, dead-PID or corrupt `reset.lock` immediately instead of
+waiting behind a previous process. A live reset heartbeats its lock every 3 s; normal resets
+still wait for it, while force gets the lock at once.
 
 ## Config
 
@@ -193,8 +213,12 @@ ZENDU_WARP_PORT=40000
 ZENDU_ROUTE_BACKEND=rootless
 ZENDU_QUEUE_SIZE=4
 ZENDU_QUEUE_CONCURRENCY=3
-ZENDU_QUEUE_PROBE=0
+ZENDU_QUEUE_PROBE=1
 ZENDU_QUEUE_WAIT_MS=600000
+ZENDU_QUEUE_VERIFY_TTL_MS=120000
+ZENDU_QUOTA_DRY_PROBES=3
+ZENDU_QUOTA_RECHECK_MS=120000
+ZENDU_QUOTA_MAX_WAIT_S=7200
 ZENDU_MAX_PER_HOUR=30
 ZENDU_ATTEMPTS=3
 ZENDU_WAIT_MS=60000
@@ -230,7 +254,7 @@ journalctl -u zenducode-api -f
 Engine and embedded web UI are built on GitHub Actions
 (`.github/workflows/build-zenducode.yml`, `workflow_dispatch`) for `linux-x64`, `linux-arm64`
 and `windows-x64`. The `publish` job uploads `zenducode-linux-x64`, `zenducode-linux-arm64`,
-`zenducode-windows-x64.exe` and their `.sha256` files to release `v1.1` with `--clobber`.
+`zenducode-windows-x64.exe` and their `.sha256` files to release `v1.2` with `--clobber`.
 
 ## Update
 

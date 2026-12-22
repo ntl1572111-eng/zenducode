@@ -10,7 +10,7 @@
 # first run, so no system packages, no kernel modules, no Node.js, no sudo.
 #
 # Flags (when running the file directly):
-#   --tag <tag>          release tag with the engine assets     (default: v1.1)
+#   --tag <tag>          release tag with the engine assets     (default: v1.2)
 # #   --local <path>       use a local engine binary instead of downloading
 #   --token <pat>        GitHub token for a private repo (or set GH_TOKEN / ZENDUCODE_TOKEN)
 #   --dir <path>         engine install directory
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
-TAG="${ZENDUCODE_TAG:-v1.1}"
+TAG="${ZENDUCODE_TAG:-v1.2}"
 TOKEN="${GH_TOKEN:-${ZENDUCODE_TOKEN:-}}"
 LOCAL_BINARY=""
 WANT_SERVICE=0
@@ -205,7 +205,7 @@ ZENDU_WARP_PORT=$WARP_PORT
 ZENDU_ROUTE_BACKEND=rootless
 ZENDU_QUEUE_SIZE=4
 ZENDU_QUEUE_CONCURRENCY=3
-ZENDU_QUEUE_PROBE=0
+ZENDU_QUEUE_PROBE=1
 ZENDU_QUEUE_WAIT_MS=600000
 
 # The tunnel control connection must not ride the exit router.

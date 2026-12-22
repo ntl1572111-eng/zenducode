@@ -22,6 +22,7 @@ const HELPER_COMMANDS = new Set([
   "status",
   "ip",
   "probe",
+  "quota",
   "doctor",
   "warp",
   "tunnel",

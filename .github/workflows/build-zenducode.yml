@@ -160,7 +160,10 @@ jobs:
           echo "$out"
           echo "$out" | grep -q 'HTTP_PROXY=http://127.0.0.1:40000'
           ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 api --help | grep -q '/v1/messages'
-          ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 help | grep -q 'zenducode api' 
+          ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 quota --help | grep -q 'quota'
+          ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 help | grep -q 'zenducode api'
+          node scripts/smoke-api.mjs ./zenducode-linux-x64
+          node scripts/smoke-reset.mjs ./zenducode-linux-x64
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true'
@@ -176,6 +179,12 @@ jobs:
     if: needs.build.result == 'success' && (github.event.inputs.target == '' || github.event.inputs.target == 'all' || github.event.inputs.target == 'windows-x64')
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - uses: actions/download-artifact@v4
         with:
           name: zenducode-windows-x64
@@ -199,6 +208,11 @@ jobs:
           $help = & $exe.FullName api --help
           if ($LASTEXITCODE -ne 0) { throw "api --help exited $LASTEXITCODE" }
           if (($help -join "`n") -notmatch '/v1/messages') { throw "api help missing anthropic endpoint" }
+          $qh = & $exe.FullName quota --help
+          if ($LASTEXITCODE -ne 0) { throw "quota --help exited $LASTEXITCODE" }
+          if (($qh -join "`n") -notmatch 'quota') { throw "quota help missing" }
+          node scripts/smoke-api.mjs $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "smoke-api failed" }
 
   publish:
     needs: [build, smoke-windows]
@@ -215,7 +229,7 @@ jobs:
 
       - name: Publish assets to release
         env:
-          RELEASE_TAG: v1.1
+          RELEASE_TAG: v1.2
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
@@ -223,7 +237,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --title "ZenduCode $RELEASE_TAG" \
-              --notes "ZenduCode engine builds: Linux x86_64/aarch64 and Windows x64, embedded web UI, native /jailbreak auto-prompt controls."
+              --notes "ZenduCode engine builds: Linux x86_64/aarch64 and Windows x64, embedded web UI, native /jailbreak auto-prompt controls, quota-aware route queue, and quota-window hold."
           fi
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             dist/zenducode-*

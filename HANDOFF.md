@@ -1,4 +1,29 @@
-# ZenduCode handoff — 2026-12-17
+# ZenduCode handoff — 2026-12-22 (v1.2)
+
+## v1.2 summary
+
+- `reset --force` / `-f` aliases parsed; corrupt/empty `reset.lock` removed; dead-PID, foreign
+  and aged locks broken; force never waits on a prior reset. Reset rotation uses a bounded
+  `/rotate?timeoutMs=`.
+- Quota-aware router queue (`packages/cli/src/zendu/helper.mjs`): `ZENDU_QUEUE_PROBE` defaults
+  on; each candidate gets a one-token completion via `probeUpstreamDetailed` before enqueue;
+  router tracks `quota` (`alive`, `retryAfter`, `until`, `dryStreak`, `probeCooldownUntil`),
+  exposes it in `GET /status`, accepts `POST /quota` reports from API/CLI/reset, pauses
+  provisioning after repeated dry probes, and re-probes stale queued exits at rotation.
+- API (`packages/cli/src/zendu/api.mjs`): 429 quota reports dry state to router, rotates when a
+  clean standby exists, holds the same request through pool-dry quota windows
+  (`waitForQuota`, `ZENDU_API_DRY_WAIT`, max `ZENDU_API_DRY_WAIT_MAX_S`), aborts on client
+  disconnect, reports alive on 200; Sse chunk boundary normalization fixed; OpenAI + Anthropic
+  streaming/non-streaming/tool-use verified against local mock upstream/router.
+- New helper command `zenducode quota|probe` (`--help`, JSON output, reports to router);
+  `doctor`/`ip`/`status` show quota state.
+- Tests: `scripts/smoke-api.mjs` (mock upstream + mock router end-to-end for OpenAI/Anthropic,
+  streaming, tools, 429 rotation, pool-dry hold, non-quota passthrough) and
+  `scripts/smoke-reset.mjs` (corrupt/dead/foreign/stale lock force-reset). Both run in Actions
+  on linux-x64; smoke-api also runs on windows-x64.
+- Version bumped to 1.2 (`package.json`, `packages/cli/package.json`, helper VERSION, installers
+  default tag, workflow `RELEASE_TAG`, README). `quota` added to `entry.ts` helper commands.
+
 
 Audience: the coding agent on **192.168.1.19** (aarch64 Debian box, `root` shell available to
 Operator). Read this file, then continue the work from "Next steps on this box".

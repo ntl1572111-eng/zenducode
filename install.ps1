@@ -9,7 +9,7 @@
 # Node.js.
 #
 # Flags (when running the file directly):
-#   -Tag <tag>       release tag with the engine asset      (default: v1.1)
+#   -Tag <tag>       release tag with the engine asset      (default: v1.2)
 #   -Token <pat>     GitHub token for a private repo
 #   -Dir <path>      engine install directory
 #   -StateDir <path> state directory (router state, usque, logs)
@@ -19,7 +19,7 @@
 #   -Help
 [CmdletBinding()]
 param(
-  [string]$Tag = "v1.1",
+  [string]$Tag = "v1.2",
   [string]$Token = $env:GH_TOKEN,
   [string]$Dir = "",
   [string]$StateDir = "",
@@ -105,7 +105,7 @@ if (-not (Test-Path $EnvFile)) {
     "ZENDU_ROUTE_BACKEND=rootless",
     "ZENDU_QUEUE_SIZE=4",
     "ZENDU_QUEUE_CONCURRENCY=3",
-    "ZENDU_QUEUE_PROBE=0",
+    "ZENDU_QUEUE_PROBE=1",
     "ZENDU_QUEUE_WAIT_MS=600000",
     "ZENDU_MAX_PER_HOUR=30",
     "ZENDU_STATE_DIR=$StateDir",

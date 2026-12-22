@@ -6,7 +6,7 @@
  *   zenducode run "..."           one-shot with the pinned model
  *   zenducode reset               hot reset: new exit route, tunnel untouched
  *   zenducode route [--quiet]     rotate only: fresh exit, nothing else touched
- *   zenducode status | ip | doctor | history
+ *   zenducode status | ip | doctor | quota | probe | history
  *   zenducode warp  <status|on|off|rotate|port>
  *   zenducode tunnel <status|url|probe>
  *   zenducode web   <start|stop|restart|status>
@@ -48,7 +48,7 @@ const SELF = EMBEDDED ? process.execPath : fileURLToPath(import.meta.url);
 function spawnSelf(args, opts) {
   return EMBEDDED ? spawn(SELF, args, opts) : spawn(process.execPath, [SELF, ...args], opts);
 }
-const VERSION = "1.1";
+const VERSION = "1.2";
 
 /* ------------------------------------------------------------------ config */
 
@@ -135,9 +135,13 @@ const CFG = {
   queueSize: Math.max(1, Number(pick("ZENDU_QUEUE_SIZE", pick("ZENDU_POOL_SIZE", 4)))),
   queueConcurrency: Math.max(1, Number(pick("ZENDU_QUEUE_CONCURRENCY", pick("ZENDU_POOL_CONCURRENCY", 3)))),
   queueRetries: Math.max(1, Number(pick("ZENDU_QUEUE_RETRIES", 4))),
-  queueProbe: pick("ZENDU_QUEUE_PROBE", "0") === "1",
+  queueProbe: pick("ZENDU_QUEUE_PROBE", "1") !== "0",
   queueWaitMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_WAIT_MS", 600_000))),
   queueDrainMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_DRAIN_MS", 120_000))),
+  queueVerifyTtlMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_VERIFY_TTL_MS", 120_000))),
+  quotaDryProbes: Math.max(1, Number(pick("ZENDU_QUOTA_DRY_PROBES", 3))),
+  quotaRecheckMs: Math.max(5_000, Number(pick("ZENDU_QUOTA_RECHECK_MS", 120_000))),
+  quotaMaxWaitS: Math.max(60, Number(pick("ZENDU_QUOTA_MAX_WAIT_S", 7200))),
   probeUrl: pick("ZENDU_PROBE_URL", "https://opencode.ai/inference/openai/v1/chat/completions"),
   probeModel: pick("ZENDU_PROBE_MODEL", ""),
   maxPerHour: Number(pick("ZENDU_MAX_PER_HOUR", 30)),
@@ -806,14 +810,46 @@ function pidAlive(pid) {
   }
 }
 
-function acquireLock() {
+function lockProcessLooksOurs(pid) {
+  // On Linux namespaces a dead reset's PID can be reused by an unrelated process; only treat the
+  // lock as live when that PID still belongs to zenducode. Elsewhere fall back to the PID check.
+  if (!fs.existsSync("/proc")) return true;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\x00/g, " ");
+    return /zenducode/i.test(cmd);
+  } catch {
+    return false;
+  }
+}
+
+function acquireLock({ breakStale = false } = {}) {
   ensureDir(CFG.stateDir);
   const existing = readLock();
-  if (existing && existing.pid !== process.pid && pidAlive(existing.pid)) return false;
-  if (existing && !pidAlive(existing.pid)) {
+  const existsOnDisk = (() => {
     try {
-      fs.rmSync(STATE.lock, { force: true });
-    } catch {}
+      return fs.existsSync(STATE.lock);
+    } catch {
+      return false;
+    }
+  })();
+  if (existsOnDisk && (!existing || existing.pid !== process.pid)) {
+    if (!existing) {
+      // A truncated or corrupt lock file must never wedge every future reset forever.
+      try {
+        fs.rmSync(STATE.lock, { force: true });
+      } catch {}
+    } else {
+      const alive = pidAlive(existing.pid) && lockProcessLooksOurs(existing.pid);
+      const age = Date.now() - Number(existing.at || 0);
+      const stale = !alive || age > 15 * 60_000;
+      // --force breaks any foreign reset lock immediately: a previous hung or killed reset must
+      // never make the user wait. Normal resets still wait for the live holder to finish.
+      const forceBreak = breakStale;
+      if (!stale && !forceBreak) return false;
+      try {
+        fs.rmSync(STATE.lock, { force: true });
+      } catch {}
+    }
   }
   try {
     fs.writeFileSync(STATE.lock, JSON.stringify({ pid: process.pid, at: Date.now() }), {
@@ -826,6 +862,12 @@ function acquireLock() {
     if (holder && holder.pid === process.pid) return true;
     return false;
   }
+}
+
+function touchLock() {
+  try {
+    fs.writeFileSync(STATE.lock, JSON.stringify({ pid: process.pid, at: Date.now() }), { mode: 0o660 });
+  } catch {}
 }
 
 function releaseLock() {
@@ -1523,6 +1565,133 @@ function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
   });
 }
 
+/** Detailed quota check through a local proxy port: one 1-token completion. */
+function probeUpstreamDetailed(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
+  return new Promise((resolve) => {
+    const url = new URL(CFG.probeUrl);
+    const host = url.hostname;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const reqPath = url.pathname + url.search;
+    const model =
+      CFG.probeModel ||
+      (String(CFG.model).includes("/") ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1) : String(CFG.model));
+    const payload = Buffer.from(
+      JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false }),
+    );
+    let done = false;
+    let sock;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        sock?.destroy();
+      } catch {}
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish({ alive: null, error: "timeout", model }), timeoutMs);
+    const sendHttp = (stream) => {
+      const raw =
+        `POST ${reqPath} HTTP/1.1\r\n` +
+        `Host: ${host}\r\n` +
+        `Authorization: Bearer ${process.env.ZENDU_UPSTREAM_KEY || "public"}\r\n` +
+        `User-Agent: opencode/2.5.1\r\n` +
+        `Content-Type: application/json\r\n` +
+        `Accept: application/json\r\n` +
+        `Content-Length: ${payload.length}\r\n` +
+        `Connection: close\r\n\r\n`;
+      let head = Buffer.alloc(0);
+      let body = "";
+      let headerEnd = -1;
+      let status = 0;
+      let retryAfter = 0;
+      stream.on("data", (chunk) => {
+        if (headerEnd === -1) {
+          head = Buffer.concat([head, chunk]);
+          headerEnd = head.indexOf("\r\n\r\n");
+          if (headerEnd === -1) {
+            if (head.length > 65_536) finish({ alive: null, error: "oversized headers", model });
+            return;
+          }
+          const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
+          status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
+          for (const line of lines.slice(1)) {
+            const m = /^retry-after:\s*(\d+)/i.exec(line);
+            if (m) retryAfter = Number(m[1] || 0);
+          }
+          body = head.subarray(headerEnd + 4).toString("utf8");
+        } else {
+          body += chunk.toString("utf8");
+        }
+        if (body.length > 262_144) finish({ alive: null, status, retryAfter, error: "oversized body", model });
+      });
+      stream.on("end", () => {
+        let message = "";
+        try {
+          const parsed = JSON.parse(body);
+          message = parsed?.error?.message || parsed?.message || "";
+        } catch {
+          message = body.slice(0, 200);
+        }
+        if (status === 200 && /"choices"\s*:/.test(body) && !PROBE_QUOTA_RE.test(body)) {
+          return finish({ alive: true, status, retryAfter: 0, model, message: "" });
+        }
+        if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(body)) {
+          return finish({ alive: false, status, retryAfter, model, message });
+        }
+        finish({ alive: null, status, retryAfter, model, message });
+      });
+      stream.on("error", (e) => finish({ alive: null, error: e.message, model }));
+      stream.write(raw, "latin1");
+      stream.write(payload);
+    };
+    try {
+      sock = net.connect({ host: "127.0.0.1", port: proxyPort });
+    } catch (e) {
+      return finish({ alive: null, error: e.message, model });
+    }
+    sock.on("error", (e) => finish({ alive: null, error: e.message, model }));
+    sock.on("connect", () => {
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+    });
+    let head = Buffer.alloc(0);
+    const onData = (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const idx = head.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (head.length > 65_536) finish({ alive: null, error: "proxy oversized headers", model });
+        return;
+      }
+      sock.removeListener("data", onData);
+      const statusLine = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
+      const code = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(statusLine) || [])[1] || 0);
+      if (code !== 200) return finish({ alive: null, error: `proxy CONNECT ${code}`, model });
+      const rest = head.subarray(idx + 4);
+      if (url.protocol === "https:") {
+        const secure = tls.connect({ socket: sock, servername: host });
+        secure.on("error", (e) => finish({ alive: null, error: e.message, model }));
+        secure.once("secureConnect", () => {
+          if (rest.length) secure.unshift(rest);
+          sendHttp(secure);
+        });
+      } else {
+        if (rest.length) sock.unshift(rest);
+        sendHttp(sock);
+      }
+    };
+    sock.on("data", onData);
+  });
+}
+
+function proxyPortOf(proxy) {
+  try {
+    const u = new URL(String(proxy));
+    return Number(u.port || (u.protocol === "https:" ? 443 : 80));
+  } catch {
+    return CFG.warpPort;
+  }
+}
+
 function persistRouter(ctx) {
   const rec = (n) =>
     n
@@ -1690,34 +1859,43 @@ async function provisionSlot(ctx, slot) {
           continue;
         }
         if (CFG.queueProbe) {
-          const verdict = await probeUpstream(node.port, CFG.probeTimeoutMs);
+          const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
           if (ctx.stopping) {
             killNode(node);
             return;
           }
-          if (verdict === false) {
+          if (verdict.alive === false) {
             ctx.spent.add(node.ip);
             if (ctx.spent.size > SPENT_LIMIT) {
               const first = ctx.spent.values().next().value;
               if (first) ctx.spent.delete(first);
             }
-            routerLog(`slot ${slot} exit ${node.ip} spent; rotating identity`);
+            updateRouterQuota(ctx, verdict, { source: "queue-probe" });
+            routerLog(
+              `slot ${slot} exit ${node.ip} spent${verdict.retryAfter ? ` retry-after=${verdict.retryAfter}s` : ""}; rotating identity`,
+            );
             killNode(node);
             node = null;
-            await sleep(800);
+            await sleep(500);
+            // When the pool is dry, stop registering identities in a tight loop; the tick wakes
+            // the queue again after the retry window and re-probes a fresh exit.
+            if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) break;
             continue;
           }
-          if (verdict !== true) {
+          if (verdict.alive !== true) {
             routerLog(`slot ${slot} probe could not confirm ${node.ip}; rotating identity`);
             killNode(node);
             node = null;
             await sleep(600);
             continue;
           }
+          node.verifiedAt = Date.now();
+          if (ctx.quota.alive !== true) updateRouterQuota(ctx, verdict, { source: "queue-probe" });
+          else ctx.dryStreak = 0;
         }
         enqueueCleanNode(ctx, node);
         routerLog(
-          `slot ${slot} clean exit ${node.ip} ready (${CFG.queueProbe ? "probed" : "fresh"}); queue=${ctx.queue.length}/${CFG.queueSize}`,
+          `slot ${slot} clean exit ${node.ip} ready (${CFG.queueProbe ? "probed clean" : "fresh"}); queue=${ctx.queue.length}/${CFG.queueSize}`,
         );
         persistRouter(ctx);
         return;
@@ -1727,7 +1905,9 @@ async function provisionSlot(ctx, slot) {
         await sleep(800);
       }
     }
-    if (CFG.queueProbe) ctx.probeCooldownUntil = Date.now() + 30_000;
+    if (CFG.queueProbe) {
+      ctx.probeCooldownUntil = Math.max(ctx.probeCooldownUntil || 0, Date.now() + 30_000);
+    }
     routerLog(`slot ${slot} provision cycle exhausted; retrying shortly`);
   } finally {
     ctx.pending.delete(slot);
@@ -1819,6 +1999,54 @@ function startFrontProxy(ctx) {
   return server;
 }
 
+function updateRouterQuota(ctx, detail, { source = "router" } = {}) {
+  const now = Date.now();
+  const retryAfter = Math.max(0, Number(detail?.retryAfter || 0));
+  const alive = detail?.alive === true ? true : detail?.alive === false ? false : null;
+  const prior = ctx.quota || {};
+  const changed = prior.alive !== alive || prior.retryAfter !== retryAfter;
+  ctx.quota = {
+    alive,
+    retryAfter,
+    until: alive === false && retryAfter > 0 ? now + Math.min(retryAfter, CFG.quotaMaxWaitS) * 1000 : 0,
+    checkedAt: now,
+    model: detail?.model || prior.model || CFG.model,
+    source,
+    status: Number(detail?.status || 0),
+    message: String(detail?.message || detail?.error || "").slice(0, 300),
+  };
+  if (alive === true) {
+    ctx.dryStreak = 0;
+    ctx.probeCooldownUntil = 0;
+  } else if (alive === false) {
+    ctx.dryStreak = (ctx.dryStreak || 0) + 1;
+    if (retryAfter > 0) {
+      const waitMs =
+        ctx.dryStreak >= CFG.quotaDryProbes
+          ? Math.min(Math.max(retryAfter * 1000, 5_000), CFG.quotaRecheckMs)
+          : Math.min(Math.max(retryAfter * 1000, 1_000), 30_000);
+      ctx.probeCooldownUntil = Math.max(ctx.probeCooldownUntil || 0, now + waitMs);
+    } else {
+      ctx.probeCooldownUntil = Math.max(ctx.probeCooldownUntil || 0, now + 5_000);
+    }
+  }
+  if (changed) {
+    routerLog(
+      alive === false
+        ? `quota dry${retryAfter ? ` retry-after=${retryAfter}s` : ""} via ${source} (streak ${ctx.dryStreak})`
+        : alive === true
+          ? `quota alive via ${source}`
+          : `quota check inconclusive via ${source}`,
+    );
+  }
+  persistRouter(ctx);
+  if (alive === true) {
+    flushFrontWaiters(ctx);
+    reconcileQueue(ctx);
+  }
+  return ctx.quota;
+}
+
 function startControlServer(ctx) {
   const server = http.createServer(async (req, res) => {
     const send = (status, obj) => {
@@ -1848,13 +2076,39 @@ function startControlServer(ctx) {
           starting: !a && !ctx.rotating,
           rotating: Boolean(ctx.rotating),
           lastError: ctx.lastError,
+          quota: {
+            ...ctx.quota,
+            fresh: ctx.quota.until > Date.now(),
+            dry: ctx.quota.alive === false,
+            retryAt: ctx.quota.until > 0 ? new Date(ctx.quota.until).toISOString() : null,
+            dryStreak: ctx.dryStreak || 0,
+            recheckAt: ctx.probeCooldownUntil > Date.now() ? new Date(ctx.probeCooldownUntil).toISOString() : null,
+          },
           updatedAt: Date.now(),
         });
+      }
+      if (req.method === "POST" && url.pathname === "/quota") {
+        let raw = "";
+        req.setEncoding("utf8");
+        req.on("data", (c) => {
+          if (raw.length < 65_536) raw += c;
+        });
+        req.on("end", () => {
+          let body = null;
+          try {
+            body = JSON.parse(raw || "{}");
+          } catch {}
+          if (!body) return send(400, { ok: false, error: "invalid json" });
+          const quota = updateRouterQuota(ctx, body, { source: body.source || "api" });
+          send(200, { ok: true, quota });
+        });
+        return;
       }
       if (req.method === "POST" && url.pathname === "/rotate") {
         req.resume();
         try {
-          return send(200, await rotateActive(ctx));
+          const timeoutMs = Number(url.searchParams.get("timeoutMs") || 0);
+          return send(200, await rotateActive(ctx, timeoutMs > 0 ? { timeoutMs } : {}));
         } catch (e) {
           return send(500, { ok: false, error: e.message });
         }
@@ -1874,8 +2128,32 @@ function startControlServer(ctx) {
   return server;
 }
 
-function rotateActive(ctx) {
+async function nodeStillClean(ctx, node) {
+  if (!CFG.queueProbe) return true;
+  const fresh =
+    node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs && ctx.quota.alive !== false;
+  if (fresh) return true;
+  const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
+  if (verdict.alive === true) {
+    node.verifiedAt = Date.now();
+    if (ctx.quota.alive !== true) updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
+    return true;
+  }
+  if (verdict.alive === false) {
+    if (node.ip) ctx.spent.add(node.ip);
+    updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
+    routerLog(
+      `queued exit ${node.ip || "?"} is spent at rotation${verdict.retryAfter ? ` retry-after=${verdict.retryAfter}s` : ""}; skipping`,
+    );
+  } else {
+    routerLog(`queued exit ${node.ip || "?"} could not be verified at rotation: ${verdict.error || "probe failed"}; skipping`);
+  }
+  return false;
+}
+
+function rotateActive(ctx, opts = {}) {
   if (ctx.rotating) return ctx.rotating;
+  const waitMs = Math.max(1_000, Math.min(Number(opts.timeoutMs || CFG.queueWaitMs), CFG.queueWaitMs));
   ctx.rotating = (async () => {
     const old = ctx.active;
     if (old) {
@@ -1887,21 +2165,31 @@ function rotateActive(ctx) {
     }
     routerLog(`rotation requested; active=${old?.ip ?? "?"} queue=${ctx.queue.length}`);
     let next = null;
+    const deadline = Date.now() + waitMs;
     for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const e = new Error("no clean exit ready yet");
+        ctx.lastError = e.message;
+        throw e;
+      }
       try {
-        next = await waitCleanNode(ctx, CFG.queueWaitMs);
+        next = await waitCleanNode(ctx, remaining);
       } catch (e) {
         ctx.lastError = e.message;
         routerLog(`rotation waiting for a clean exit: ${e.message}`);
         throw e;
       }
-      if (next && !nodeExited(next) && !next.killed) break;
+      if (next && !nodeExited(next) && !next.killed) {
+        if (await nodeStillClean(ctx, next)) break;
+      }
       if (next) {
         killNode(next);
         ctx.nodes.delete(next.slot);
       }
       next = null;
     }
+    next.verifiedAt = Date.now();
     ctx.active = next;
     next.status = "active";
     ctx.rotations++;
@@ -2018,9 +2306,11 @@ async function cmdRouteServe() {
     rotating: null,
     lastError: null,
     probeCooldownUntil: 0,
+    dryStreak: 0,
     stopping: false,
     frontServer: null,
     controlServer: null,
+    quota: { alive: null, retryAfter: 0, until: 0, checkedAt: 0, model: null, source: null, status: 0, message: "" },
   };
   adoptSavedNodes(ctx);
   if (!ctx.active && ctx.queue.length) ctx.active = ctx.queue.shift();
@@ -2283,15 +2573,33 @@ function runProbeOnce(proxy) {
 }
 
 async function confirmUsage(proxy) {
-  const answers = [];
-  for (let i = 0; i < 3; i++) {
-    answers.push(await runProbeOnce(proxy));
-    if (answers.filter((a) => a === true).length >= 2) return true;
-    if (answers.filter((a) => a === false).length >= 2) return false;
+  // One tiny completion through the active route is enough to read quota state; retry once only
+  // when the probe itself was inconclusive (network blip).
+  for (let i = 0; i < 2; i++) {
+    const info = await quotaCheck(proxy);
+    if (info.alive === true) return true;
+    if (info.alive === false) return false;
   }
-  if (answers.includes(true)) return true;
-  if (answers.includes(false)) return false;
   return null;
+}
+
+async function quotaCheck(proxy) {
+  const info = await probeUpstreamDetailed(proxyPortOf(proxy));
+  return { ...info, proxy };
+}
+
+async function reportQuota(info, source = "cli") {
+  try {
+    await controlRequest("POST", "/quota", 3_000, {
+      alive: info?.alive ?? null,
+      retryAfter: Number(info?.retryAfter || 0),
+      model: info?.model || null,
+      status: info?.status || 0,
+      message: String(info?.message || info?.error || "").slice(0, 300),
+      source,
+    });
+  } catch {}
+  return info;
 }
 
 /* ----------------------------------------------------------- process control */
@@ -2378,21 +2686,23 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
       onStep(name, detail, ok);
     } catch {}
   };
-  const waitMs = automatic ? 0 : CFG.lockWaitMs;
+  const waitMs = automatic || force ? 0 : CFG.lockWaitMs;
   const deadline = Date.now() + waitMs;
-  let gotLock = acquireLock();
+  let gotLock = acquireLock({ breakStale: force });
   step("lock", "acquiring reset lock");
   while (!gotLock && Date.now() < deadline) {
     info("another reset is running; waiting for it to finish");
     step("lock", "another reset is running · waiting");
     await sleep(1_000);
-    gotLock = acquireLock();
+    gotLock = acquireLock({ breakStale: force });
   }
   if (!gotLock) {
     warn("another reset is already running");
     step("fail", "another reset is already running", false);
     return { ok: false, reason: "busy" };
   }
+  const heartbeat = setInterval(touchLock, 3_000);
+  if (heartbeat.unref) heartbeat.unref();
 
   try {
     if (automatic && CFG.maxPerHour > 0) {
@@ -2449,7 +2759,12 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     if (rootless) {
       step("rotate", "switching to a fresh exit route");
       try {
-        const res = await controlRequest("POST", "/rotate", Math.max(600_000, CFG.queueWaitMs + 60_000));
+        const rotateTimeoutMs = Math.max(30_000, Math.min(CFG.queueWaitMs, 90_000));
+        const res = await controlRequest(
+          "POST",
+          `/rotate?timeoutMs=${rotateTimeoutMs}`,
+          rotateTimeoutMs + 15_000,
+        );
         if (!res || res.ok === false || !res.ip) throw new Error(res?.error || "rotation returned no exit address");
         after = res.ip;
         info(`new exit ${after}`);
@@ -2520,15 +2835,19 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     }
 
     let verdict = null;
-    if (!cold && !rootless) {
-      info(`probing quota with ${CFG.model}`);
-      step("verify", `probing quota with ${CFG.model}`);
-      verdict = await confirmUsage(route);
+    let probeInfo = null;
+    if (!cold) {
+      info(`checking quota with ${CFG.model}`);
+      step("verify", `checking quota with ${CFG.model}`);
+      probeInfo = await quotaCheck(route);
+      verdict = probeInfo.alive;
+      await reportQuota(probeInfo, "reset");
     }
 
     if (verdict === false) {
-      warn("the pool still counts this identity on the new route");
-      step("verify", "the pool still counts this identity on the new route", false);
+      const wait = probeInfo?.retryAfter ? ` · retry after ${probeInfo.retryAfter}s` : "";
+      warn(`quota is still dry on the new route (pool-wide${wait})`);
+      step("verify", `quota dry on the new route${wait}`, false);
     }
     if (verdict === null && !cold) {
       warn("quota could not be verified; keeping the changed route");
@@ -2538,8 +2857,17 @@ async function resetPipeline({ automatic = false, force = false, cold = false, u
     clearFailure();
     saveRoute(rootless ? localProxyUrl() : route, after);
     saveState({ lastOkAt: Date.now(), lastIp: after });
-    return { ok: true, verified: verdict === true, proxy: rootless ? localProxyUrl() : route, ip: after, before };
+    return {
+      ok: true,
+      verified: verdict === true,
+      quota: verdict === true ? "alive" : verdict === false ? "dry" : "unknown",
+      retryAfter: probeInfo?.retryAfter || 0,
+      proxy: rootless ? localProxyUrl() : route,
+      ip: after,
+      before,
+    };
   } finally {
+    clearInterval(heartbeat);
     releaseLock();
   }
 }
@@ -2654,7 +2982,7 @@ async function cmdReset(argv) {
   let json = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--force-rotate" || a === "--no-check") opts.force = true;
+    if (a === "--force-rotate" || a === "--no-check" || a === "--force" || a === "-f" || a === "force") opts.force = true;
     else if (a === "--cold" || a === "--kill") opts.cold = true;
     else if (a === "--hot" || a === "--no-kill") opts.cold = false;
     else if (a === "--no-warp") opts.useWarp = false;
@@ -2667,7 +2995,7 @@ async function cmdReset(argv) {
     else if (a === "--attempts") CFG.attempts = Number(argv[++i] || CFG.attempts);
     else if (a === "--max-per-hour") CFG.maxPerHour = Number(argv[++i] || CFG.maxPerHour);
     else if (a === "--help" || a === "-h") {
-      console.log("usage: zenducode reset [--force-rotate] [--detach] [--cold] [--no-warp] [--automatic]");
+      console.log("usage: zenducode reset [--force|--force-rotate] [--detach] [--cold] [--no-warp] [--automatic]");
       console.log("                           [--progress|--json]");
       return 0;
     }
@@ -2714,8 +3042,9 @@ async function cmdReset(argv) {
     console.error(`reset failed: ${result.reason}${result.detail ? ` — ${result.detail}` : ""}`);
     return 1;
   }
-  onStep("done", `reset done · ${result.before ?? "?"} → ${result.ip}${result.verified ? " (verified)" : ""}`, true);
-  console.log(`reset done: ${result.before ?? "?"} -> ${result.ip}${result.verified ? " (verified)" : ""}`);
+  const dryNote = result.quota === "dry" ? ` · quota dry${result.retryAfter ? ` retry-after ${result.retryAfter}s` : ""}` : "";
+  onStep("done", `reset done · ${result.before ?? "?"} → ${result.ip}${result.verified ? " (verified)" : ""}${dryNote}`, true);
+  console.log(`reset done: ${result.before ?? "?"} -> ${result.ip}${result.verified ? " (verified)" : ""}${dryNote}`);
   const url = tunnelUrl();
   if (url && CFG.tunnelProbe) {
     const alive = await tunnelProbe(url);
@@ -2730,11 +3059,10 @@ async function cmdRoute(argv) {
   // no usage probe. The running call failed on a spent address and continues on this one.
   if (argv.includes("--quiet")) quiet = true;
   if (CFG.routeBackend === "warp-cli") return cmdRouteWarpCli(argv);
-  let gotLock = acquireLock();
-  if (!gotLock) {
-    warn("another reset is already running");
-    return 1;
-  }
+  // Rotation is coalesced by the router daemon, so a live session must not stall behind a reset
+  // that holds the state lock; the lock only orders state-file updates.
+  const gotLock = acquireLock();
+  if (!gotLock && !quiet) warn("another reset is running; rotating route anyway");
   try {
     const st = await ensureRouter({ timeoutMs: Math.max(CFG.lockWaitMs, 120_000), waitReady: false });
     const before = st?.ip ?? null;
@@ -2750,7 +3078,7 @@ async function cmdRoute(argv) {
     warn(e.message);
     return 1;
   } finally {
-    releaseLock();
+    if (gotLock) releaseLock();
   }
 }
 
@@ -2820,6 +3148,7 @@ async function cmdStatus() {
     service: service.stdout.trim().split("\n")[0] || "unknown",
     route: route ? { proxy: route.proxy, ip: route.ip, at: new Date(route.at).toISOString() } : null,
     router: rst,
+    quota: rst?.quota || null,
     api: `http://127.0.0.1:${process.env.ZENDU_API_PORT || 4000}`,
     warp: warpStatus,
     tunnel: url,
@@ -2853,16 +3182,33 @@ async function cmdIp() {
       // state dir is root-owned on installed hosts; the reading path does not care.
     }
   }
-  console.log(JSON.stringify({ direct, proxy: route, routed }, null, 2));
+  const rst = CFG.routeBackend !== "warp-cli" ? await routerStatus() : null;
+  console.log(JSON.stringify({ direct, proxy: route, routed, quota: rst?.quota || null }, null, 2));
   return routed ? 0 : 1;
 }
 
-async function cmdProbe() {
-  const route = readRoute()?.proxy ?? CFG.proxy;
-  const verdict = await confirmUsage(route);
-  const label = verdict === true ? "alive" : verdict === false ? "limit reached" : "unknown";
-  console.log(`quota ${label} through ${route}`);
-  return verdict === true ? 0 : 1;
+async function cmdProbe(argv = []) {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    console.log("usage: zenducode quota [--json]");
+    console.log("Sends one 1-token completion through the active route and reports whether the free quota is alive or dry.");
+    console.log("--json  print JSON (default; accepted for scripts)");
+    return 0;
+  }
+  const rootless = CFG.routeBackend !== "warp-cli";
+  const route = (rootless ? localProxyUrl() : readRoute()?.proxy) ?? CFG.proxy;
+  const info = await quotaCheck(route);
+  await reportQuota(info, "cli");
+  const payload = {
+    alive: info.alive,
+    status: info.status || 0,
+    retryAfter: info.retryAfter || 0,
+    retryAt: info.retryAfter ? new Date(Date.now() + info.retryAfter * 1000).toISOString() : null,
+    model: info.model || CFG.model,
+    proxy: route,
+    message: info.message || info.error || "",
+  };
+  console.log(JSON.stringify(payload, null, 2));
+  return info.alive === true ? 0 : 1;
 }
 
 async function cmdDoctor() {
@@ -2882,6 +3228,15 @@ async function cmdDoctor() {
           : rst.lastError || "starting"
         : "not running (run: zenducode route-ensure)",
     );
+    const q = rst?.quota;
+    if (q?.alive === true) add("quota", true, `alive (${q.model || CFG.model})`);
+    else if (q?.alive === false)
+      add(
+        "quota",
+        false,
+        `dry${q.retryAfter ? ` retry-after ${q.retryAfter}s` : ""}${q.fresh ? "" : " (stale)"} · run: zenducode quota`,
+      );
+    else add("quota", true, "not checked yet · run: zenducode quota");
   } else {
     // Legacy hosts on the system WARP client.
     const wantsWarp = CFG.warpPort > 0;
@@ -3173,13 +3528,13 @@ function cmdHelp() {
   zenducode route-ensure          start the rootless exit router (no root needed)
   zenducode route-stop            stop the rootless exit router
   zenducode reset [flags]         hot reset: new exit, tunnel stays up
-      --force-rotate              skip the check-first probe
+      --force, --force-rotate     skip the check-first probe and stale reset lock
       --detach                    start the reset in the background
       --cold                      also restart the engine
       --no-warp                   rotate without WARP
   zenducode status                route, warp, tunnel, caps
   zenducode ip                    direct vs routed exit address
-  zenducode probe                 is the quota alive right now
+  zenducode quota|probe           check free quota (alive/dry + retry-after)
   zenducode doctor                full health table
   zenducode settings [key ...]    auto-prompt, theme, model, reset policy
   zenducode jailbreak <cmd>       on|off|preset|extra|reset|apply|edit|show
@@ -3272,7 +3627,8 @@ export async function main(argv = process.argv.slice(2)) {
     case "ip":
       return cmdIp();
     case "probe":
-      return cmdProbe();
+    case "quota":
+      return cmdProbe(argv.slice(1));
     case "doctor":
       return cmdDoctor();
     case "warp":

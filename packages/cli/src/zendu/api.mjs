@@ -29,6 +29,19 @@ function spawnHelper(args, opts) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleepAbortable = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 const randomID = (prefix) => `${prefix}${crypto.randomBytes(12).toString("hex")}`;
 
 const QUOTA_RE =
@@ -295,7 +308,7 @@ async function* sseEvents(stream) {
   let buf = "";
   stream.setEncoding("utf8");
   for await (const chunk of stream) {
-    buf += chunk.replace(/\r\n/g, "\n");
+    buf = (buf + chunk).replace(/\r\n/g, "\n");
     let idx;
     while ((idx = buf.indexOf("\n\n")) !== -1) {
       const raw = buf.slice(0, idx);
@@ -337,7 +350,8 @@ class RouteControl {
     this.rotating = null;
   }
 
-  control(method, path, timeoutMs = 5_000) {
+  control(method, path, timeoutMs = 5_000, payload = null) {
+    const raw = method === "POST" ? JSON.stringify(payload ?? {}) : null;
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
@@ -345,7 +359,9 @@ class RouteControl {
           port: this.controlPort,
           path,
           method,
-          headers: method === "POST" ? { "content-type": "application/json", "content-length": 2 } : {},
+          headers: raw
+            ? { "content-type": "application/json", "content-length": Buffer.byteLength(raw) }
+            : {},
           timeout: timeoutMs,
         },
         (res) => {
@@ -364,7 +380,7 @@ class RouteControl {
       );
       req.on("timeout", () => req.destroy(new Error("route control timeout")));
       req.on("error", reject);
-      if (method === "POST") req.write("{}");
+      if (raw) req.write(raw);
       req.end();
     });
   }
@@ -417,7 +433,20 @@ class RouteControl {
     return st && st.rotations !== undefined ? st.rotations : null;
   }
 
-  rotate(sinceGeneration = null) {
+  async reportQuota(detail) {
+    try {
+      await this.control("POST", "/quota", 3_000, {
+        alive: detail.alive,
+        retryAfter: detail.retryAfter || 0,
+        model: detail.model || null,
+        status: detail.status || 0,
+        message: detail.message || "",
+        source: "api",
+      });
+    } catch {}
+  }
+
+  rotate(sinceGeneration = null, opts = {}) {
     if (this.rotating) return this.rotating;
     this.rotating = (async () => {
       try {
@@ -431,10 +460,18 @@ class RouteControl {
             return { ok: true, ip: st.ip, alreadyRotated: true };
           }
         }
-        const res = await this.control("POST", "/rotate", Number(process.env.ZENDU_API_ROTATE_TIMEOUT_MS || 660_000));
+        const timeoutMs = Math.max(5_000, Number(opts.timeoutMs || process.env.ZENDU_API_ROTATE_TIMEOUT_MS || 660_000));
+        const path = `/rotate?timeoutMs=${Math.round(timeoutMs)}`;
+        const res = await this.control("POST", path, timeoutMs + 15_000);
         this.log(`route rotated -> ${res.body?.ip || "?"} (queue ${res.body?.queue ?? "?"})`);
         return res.body;
       } catch (e) {
+        // A 500 from a live router means it could not produce a clean exit in time; hand that back
+        // so the caller can wait for quota instead of spawning a second long rotation.
+        if (/router returned HTTP 500|no clean exit/i.test(e.message)) {
+          this.log(`route rotation unavailable: ${e.message}`);
+          throw e;
+        }
         // The router may have been restarted between requests: try once more through the helper CLI.
         this.log(`route control rotate failed (${e.message}); falling back to helper`);
         await new Promise((resolve, reject) => {
@@ -695,9 +732,9 @@ Environment:
   const proxyHost = "127.0.0.1";
   let proxyPort = Number(process.env.ZENDU_WARP_PORT || 40000);
   let controlPort = Number(process.env.ZENDU_CONTROL_PORT || proxyPort + 1);
-  const quietLog = process.env.ZENDU_API_LOG === "1";
   const log = (msg) => {
-    if (quietLog) console.log(`[zenducode-api] ${msg}`);
+    if (process.env.ZENDU_API_LOG === "0") return;
+    console.log(`[zenducode-api] ${msg}`);
   };
 
   const route = new RouteControl({ proxyHost, proxyPort, controlPort, log });
@@ -742,10 +779,10 @@ Environment:
     res.end(data);
   };
 
-  const openaiError = (res, status, message, type = "api_error", code = null) =>
-    sendJson(res, status, { error: { message, type, param: null, code } });
-  const anthropicError = (res, status, message, type = "api_error") =>
-    sendJson(res, status, { type: "error", error: { type, message } });
+  const openaiError = (res, status, message, type = "api_error", code = null, extra = {}) =>
+    sendJson(res, status, { error: { message, type, param: null, code } }, extra);
+  const anthropicError = (res, status, message, type = "api_error", extra = {}) =>
+    sendJson(res, status, { type: "error", error: { type, message } }, extra);
 
   const readBody = (req, limit = 64 * 1024 * 1024) =>
     new Promise((resolve, reject) => {
@@ -764,8 +801,32 @@ Environment:
       req.on("error", reject);
     });
 
+  /** Hold the request until the quota window elapses (or the router reports a clean exit). */
+  async function waitForQuota({ signal, retryAfter, maxS }) {
+    const start = Date.now();
+    const fallbackS = Math.min(Math.max(Number(retryAfter || 5), 1), maxS);
+    let deadline = start + fallbackS * 1000 + 1_000;
+    const hardDeadline = start + maxS * 1000 + 300_000;
+    log(`upstream quota dry (retry-after ${retryAfter || "?"}s); holding request until ${new Date(deadline).toISOString()}`);
+    for (;;) {
+      if (signal?.aborted) return false;
+      const st = await route.status();
+      const q = st?.quota;
+      const now = Date.now();
+      if (q?.alive === true) return true;
+      if (q?.alive === false && q.until > now) {
+        // Fresh router-reported retry window; extend the wait if it moved beyond ours, bounded.
+        if (q.until + 1_000 > deadline && q.until <= hardDeadline) deadline = q.until + 1_000;
+      }
+      if (q?.alive !== false && Number(st?.queue?.length || 0) > 0) return true;
+      if (now >= deadline) return true;
+      const ok = await sleepAbortable(Math.min(deadline - now, 10_000), signal);
+      if (!ok) return false;
+    }
+  }
+
   /** Send one chat-completions request and transparently rotate+retry while the egress is spent. */
-  async function upstreamChat(payload) {
+  async function upstreamChat(payload, { signal } = {}) {
     const body = JSON.stringify(payload);
     const headers = {
       authorization: `Bearer ${opts.upstreamKey}`,
@@ -777,11 +838,12 @@ Environment:
     let rotations = 0;
     let soft = 0;
     let dryStreak = 0;
-    let waitedDry = false;
-    const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 100));
+    const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 1000));
     const DRY_WAIT = process.env.ZENDU_API_DRY_WAIT !== "0";
     const DRY_WAIT_MAX_S = Math.max(60, Number(process.env.ZENDU_API_DRY_WAIT_MAX_S || 7200));
+    const ROTATE_SHORT_MS = Math.max(5_000, Number(process.env.ZENDU_API_ROTATE_SHORT_MS || 30_000));
     for (;;) {
+      if (signal?.aborted) return { aborted: true };
       // Any request that arrives while another rotation is in flight waits here, so it always
       // leaves on the fresh route instead of racing the spent one.
       await route.waitForRotation();
@@ -798,45 +860,92 @@ Environment:
           timeoutMs: Number(process.env.ZENDU_API_UPSTREAM_TIMEOUT_MS || 120_000),
         });
       } catch (e) {
-        if (soft < 3) {
+        if (signal?.aborted) return { aborted: true };
+        if (soft < 4) {
           soft++;
-          await sleep(800 * soft);
+          const ok = await sleepAbortable(800 * soft, signal);
+          if (!ok) return { aborted: true };
           continue;
         }
         return { error: { status: 502, message: `upstream unreachable: ${e.message}` } };
       }
-      if (res.status === 200) return res;
+      if (res.status === 200) {
+        await route.reportQuota({ alive: true, status: 200, model: payload.model });
+        return res;
+      }
       let text = "";
       try {
         text = await readStream(res.stream, 2 * 1024 * 1024);
       } catch {}
-      if (isQuota(res.status, text) && rotations < MAX_ROTATIONS) {
+      if (isQuota(res.status, text)) {
         const retryAfter = Number(res.headers["retry-after"] || 0);
-        // When every exit comes back spent with a long retry-after, the quota is dry for the
-        // whole pool, not just this IP. Stop burning identities and wait out the window once.
-        if (DRY_WAIT && retryAfter >= 60) dryStreak++;
-        else dryStreak = 0;
-        if (DRY_WAIT && !waitedDry && dryStreak >= 3 && retryAfter <= DRY_WAIT_MAX_S) {
-          waitedDry = true;
-          dryStreak = 0;
-          const waitS = Math.min(retryAfter, DRY_WAIT_MAX_S) + 2;
-          log(`upstream quota dry on every exit (retry-after ${retryAfter}s); holding request ${waitS}s`);
-          await sleep(waitS * 1000);
+        const message = (() => {
+          try {
+            const p = JSON.parse(text);
+            return p?.error?.message || p?.message || "";
+          } catch {
+            return text.slice(0, 300);
+          }
+        })();
+        await route.reportQuota({ alive: false, status: res.status, retryAfter, model: payload.model, message });
+        const st = await route.status();
+        const standby = Number(st?.queue?.length || 0) > 0;
+        const routerDry = st?.quota?.alive === false;
+        if (DRY_WAIT) {
+          // Long retry windows or a dry pool: do not burn identities. Wait the window out and keep
+          // the same request open; the client never sees a quota error.
+          if (!standby || retryAfter >= 60) dryStreak++;
+          else if (retryAfter > 0) dryStreak = Math.max(0, dryStreak - 1);
+          const poolDry = retryAfter >= 60 || (routerDry && !standby) || dryStreak >= 2;
+          if (poolDry && (!standby || retryAfter >= 60)) {
+            const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
+            if (!ok) return { aborted: true };
+            dryStreak = 0;
+            log("quota window elapsed; rotating to a freshly verified exit and retrying");
+            try {
+              await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
+            } catch (e) {
+              log(`rotation after quota window is still waiting: ${e.message}; retrying on active exit`);
+            }
+            continue;
+          }
+        }
+        if (rotations < MAX_ROTATIONS) {
+          rotations++;
+          log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
+          try {
+            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS });
+          } catch (e) {
+            log(`no clean exit ready (${e.message})`);
+            if (DRY_WAIT) {
+              const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
+              if (!ok) return { aborted: true };
+              dryStreak = 0;
+              try {
+                await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
+              } catch {}
+              continue;
+            }
+            return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
+          }
           continue;
         }
-        rotations++;
-        log(`upstream quota (${res.status}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
-        try {
-          await route.rotate(generation);
-        } catch (e) {
-          log(`rotation waiting for a clean exit: ${e.message}`);
-          await sleep(1_000);
+        if (DRY_WAIT && retryAfter > 0) {
+          const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
+          if (!ok) return { aborted: true };
+          rotations = 0;
+          dryStreak = 0;
+          try {
+            await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
+          } catch {}
+          continue;
         }
-        continue;
+        return { error: { status: res.status, message: message || `upstream quota limit (HTTP ${res.status})` } };
       }
-      if ([500, 502, 503, 504].includes(res.status) && soft < 3) {
+      if ([500, 502, 503, 504].includes(res.status) && soft < 4) {
         soft++;
-        await sleep(1_000 * soft);
+        const ok = await sleepAbortable(1_000 * soft, signal);
+        if (!ok) return { aborted: true };
         continue;
       }
       let parsed = null;
@@ -853,7 +962,19 @@ Environment:
     const requestedModel = body.model || defaultModel;
     const payload = { ...body, model: mapModel(body.model, defaultModel) };
     if (payload.stream) payload.stream_options = { ...(payload.stream_options || {}), include_usage: true };
-    const result = await upstreamChat(payload);
+    const ac = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const result = await upstreamChat(payload, { signal: ac.signal });
+    if (result.aborted || ac.signal.aborted) {
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {}
+      }
+      return;
+    }
     if (result.error) {
       return openaiError(res, result.error.status || 502, result.error.message, result.error.body?.error?.type || "api_error");
     }
@@ -903,7 +1024,19 @@ Environment:
   async function handleAnthropicMessages(req, res, body) {
     const requestedModel = body.model || defaultModel;
     const payload = anthropicToOpenAI(body, defaultModel);
-    const result = await upstreamChat(payload);
+    const ac = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const result = await upstreamChat(payload, { signal: ac.signal });
+    if (result.aborted || ac.signal.aborted) {
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {}
+      }
+      return;
+    }
     if (result.error) {
       const type =
         result.error.status === 429
