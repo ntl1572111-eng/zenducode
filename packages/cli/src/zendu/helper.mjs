@@ -139,6 +139,7 @@ const CFG = {
   queueWaitMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_WAIT_MS", 600_000))),
   queueDrainMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_DRAIN_MS", 120_000))),
   queueVerifyTtlMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_VERIFY_TTL_MS", 120_000))),
+  queueHealthMs: Math.max(5_000, Number(pick("ZENDU_QUEUE_HEALTH_MS", 30_000))),
   quotaDryProbes: Math.max(1, Number(pick("ZENDU_QUOTA_DRY_PROBES", 3))),
   quotaRecheckMs: Math.max(5_000, Number(pick("ZENDU_QUOTA_RECHECK_MS", 120_000))),
   quotaMaxWaitS: Math.max(60, Number(pick("ZENDU_QUOTA_MAX_WAIT_S", 7200))),
@@ -1489,6 +1490,9 @@ async function spawnQueueNode(ctx, usqueBin, slot, genId) {
   }
   node.ip = trace.ip;
   node.warp = trace.warp;
+  node.healthAt = Date.now();
+  node.healthOk = true;
+  node.healthFailures = 0;
   pruneSlotConfigs(dir);
   return node;
 }
@@ -2142,7 +2146,7 @@ function startControlServer(ctx) {
       if (req.method === "GET" && url.pathname === "/status") {
         const a = ctx.active;
         const now = Date.now();
-        const cleanQueue = ctx.queue.filter((n) => nodeVerifiedFresh(n));
+        const cleanQueue = ctx.queue.filter((n) => nodeUsable(n));
         return send(200, {
           ready: Boolean(a && !a.killed && !nodeExited(a)),
           ip: a?.ip ?? null,
@@ -2159,7 +2163,10 @@ function startControlServer(ctx) {
             port: n.port,
             ip: n.ip,
             verifiedAt: n.verifiedAt || null,
-            clean: nodeVerifiedFresh(n),
+            clean: nodeUsable(n),
+            healthy: n.healthOk === true && !nodeExited(n) && !n.killed,
+            quotaFresh: nodeVerifiedFresh(n),
+            healthAt: n.healthAt || null,
           })),
           queueSize: ctx.queue.length,
           cleanQueueSize: cleanQueue.length,
@@ -2231,23 +2238,107 @@ function startControlServer(ctx) {
 
 function nodeVerifiedFresh(node) {
   if (!CFG.queueProbe) return true;
-  // Freshness is about this exit's own verified probe, not a quota report made through some
-  // other (possibly already rotated-away) exit by the API or CLI.
+  // Quota freshness is about this exit's own verified probe, not a quota report made through
+  // some other (possibly already rotated-away) exit by the API or CLI. It is intentionally
+  // time-bounded: a standby that sat in the queue for a while is re-probed before activation.
   return Boolean(node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs);
 }
 
+/** A queued exit is usable as standby only after its tunnel was verified healthy and its
+ *  quota was verified alive at least once. Long-idle entries stay in the queue as long as the
+ *  periodic trace health check passes; nodeStillClean re-probes quota before activation. */
+function nodeUsable(node) {
+  if (!node || node.killed || nodeExited(node)) return false;
+  if (node.healthOk !== true) return false;
+  if (CFG.queueProbe && !(Number(node.verifiedAt) > 0)) return false;
+  return true;
+}
+
+function traceMatchesNode(trace, node) {
+  return Boolean(
+    trace &&
+      trace.ip &&
+      node &&
+      trace.ip === node.ip &&
+      !(trace.warp && trace.warp !== "on"),
+  );
+}
+
+function dropQueuedNode(ctx, node, reason) {
+  const at = ctx.queue.indexOf(node);
+  if (at === -1) return;
+  ctx.queue.splice(at, 1);
+  ctx.nodes.delete(node.slot);
+  killNode(node);
+  routerLog(`queued exit ${node.ip || "?"} ${reason}; dropped`);
+  persistRouter(ctx);
+  reconcileQueue(ctx);
+}
+
+/** Cheap tunnel liveness probe (Cloudflare trace, no upstream quota spent). Two consecutive
+ *  failures or an exit IP change remove the entry; a single transient failure retries in 5s. */
+function probeNodeHealth(ctx, node, role = "queued") {
+  if (!node || nodeExited(node) || node.killed) return Promise.resolve(false);
+  if (node.healthCheck) return node.healthCheck;
+  node.healthCheck = (async () => {
+    let trace = null;
+    let error = "";
+    try {
+      trace = await traceThrough(node.port);
+      if (!trace) error = "empty trace";
+    } catch (e) {
+      error = e.message;
+    }
+    if (ctx.stopping || nodeExited(node) || node.killed) return false;
+    if (traceMatchesNode(trace, node)) {
+      node.healthAt = Date.now();
+      node.healthOk = true;
+      node.healthFailures = 0;
+      return true;
+    }
+    const mismatch = Boolean(trace && trace.ip && trace.ip !== node.ip);
+    node.healthAt = Date.now();
+    node.healthFailures = (node.healthFailures || 0) + 1;
+    const detail = mismatch
+      ? `exit ip changed ${node.ip || "?"} -> ${trace.ip}`
+      : error || (trace?.warp && trace.warp !== "on" ? `warp=${trace.warp}` : "no trace");
+    if (mismatch || node.healthFailures >= 2) {
+      node.healthOk = false;
+      routerLog(`${role} exit ${node.ip || "?"} health failed (${node.healthFailures}x: ${detail})`);
+      return false;
+    }
+    routerLog(`${role} exit ${node.ip || "?"} health check failed once (${detail}); retrying`);
+    return null;
+  })().finally(() => {
+    node.healthCheck = null;
+  });
+  return node.healthCheck;
+}
+
 function nodeStillClean(ctx, node) {
-  if (nodeVerifiedFresh(node)) return Promise.resolve(true);
+  if (!node || node.killed || nodeExited(node)) return Promise.resolve(false);
+  if (nodeVerifiedFresh(node) && node.healthOk === true) return Promise.resolve(true);
   if (node.cleanProbe) return node.cleanProbe;
   node.cleanProbe = (async () => {
+    if (!CFG.queueProbe) {
+      const ok = await probeNodeHealth(ctx, node, "queued");
+      return ok === true;
+    }
+    // An idle queued identity may have had its daily free window consumed by other users of
+    // the same shared WARP exit, so always confirm its own quota before activating it.
     const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
     if (verdict.alive === true) {
-      node.verifiedAt = Date.now();
+      const now = Date.now();
+      node.verifiedAt = now;
+      node.healthAt = now;
+      node.healthOk = true;
+      node.healthFailures = 0;
       if (ctx.quota.alive !== true) updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
       return true;
     }
     if (verdict.alive === false) {
       if (node.ip) ctx.spent.add(node.ip);
+      node.healthOk = false;
       updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
       routerLog(
         `queued exit ${node.ip || "?"} is spent at rotation${verdict.retryAfter ? ` retry-after=${verdict.retryAfter}s` : ""}; skipping`,
@@ -2264,26 +2355,30 @@ function nodeStillClean(ctx, node) {
   return node.cleanProbe;
 }
 
-async function verifyQueuedNode(ctx, node) {
+/** Initial activation (cold start or after adopting a queue) always verifies the head instead
+ *  of promoting a stale adopted entry blindly. */
+async function activateQueuedHead(ctx) {
+  if (ctx.active || ctx.rotating || ctx.stopping) return;
+  const head = ctx.queue[0];
+  if (!head || head.activating || head.cleanProbe || head.healthCheck) return;
+  head.activating = true;
   try {
-    if (ctx.stopping || ctx.rotating) return;
-    if (!ctx.queue.includes(node) || nodeExited(node) || node.killed) return;
-    const stillClean = await nodeStillClean(ctx, node);
-    if (ctx.stopping) return;
-    if (!ctx.queue.includes(node)) return;
-    if (!stillClean || nodeExited(node) || node.killed) {
-      const at = ctx.queue.indexOf(node);
-      if (at !== -1) ctx.queue.splice(at, 1);
-      ctx.nodes.delete(node.slot);
-      killNode(node);
-      routerLog(`queued exit ${node.ip || "?"} failed re-verification; dropped`);
-      persistRouter(ctx);
-      reconcileQueue(ctx);
-    } else {
-      persistRouter(ctx);
+    if (!ctx.queue.includes(head) || nodeExited(head) || head.killed) return;
+    const ok = await nodeStillClean(ctx, head);
+    if (ctx.stopping || ctx.active || ctx.rotating) return;
+    if (!ctx.queue.includes(head)) return;
+    if (!ok) {
+      dropQueuedNode(ctx, head, "failed clean verification before activation");
+      return;
     }
+    const at = ctx.queue.indexOf(head);
+    if (at !== -1) ctx.queue.splice(at, 1);
+    activateNode(ctx, head, { initial: true });
+    routerLog(`activated queued exit ${head.ip || "?"} queue=${ctx.queue.length}/${CFG.queueSize}`);
   } catch (e) {
-    routerLog(`queued verify error: ${e.message}`);
+    if (ctx.queue.includes(head)) dropQueuedNode(ctx, head, `activation error: ${e.message}`);
+  } finally {
+    head.activating = false;
   }
 }
 
@@ -2403,6 +2498,9 @@ function adoptSavedNodes(ctx) {
       killed: false,
       status,
       verifiedAt: Number(rec.verifiedAt || 0),
+      healthAt: 0,
+      healthOk: undefined,
+      healthFailures: 0,
     };
     ctx.nodes.set(node.slot, node);
     return node;
@@ -2411,7 +2509,14 @@ function adoptSavedNodes(ctx) {
   if (active) ctx.active = active;
   for (const rec of Array.isArray(saved.queue) ? saved.queue : []) {
     const node = adopt(rec, "queued");
-    if (node) ctx.queue.push(node);
+    if (!node) continue;
+    if (CFG.queueProbe && !(Number(node.verifiedAt) > 0)) {
+      killNode(node);
+      ctx.nodes.delete(node.slot);
+      routerLog(`adopted queued exit ${node.ip || "?"} has no quota verification; dropping for refill`);
+      continue;
+    }
+    ctx.queue.push(node);
   }
   for (const rec of Array.isArray(saved.retiring) ? saved.retiring : []) {
     if (rec?.pid) {
@@ -2453,7 +2558,6 @@ async function cmdRouteServe() {
     quota: { alive: null, retryAfter: 0, until: 0, checkedAt: 0, model: null, source: null, status: 0, message: "" },
   };
   adoptSavedNodes(ctx);
-  if (!ctx.active && ctx.queue.length) ctx.active = ctx.queue.shift();
   if (ctx.active) {
     ctx.active.status = "active";
     saveRoute(localProxyUrl(), ctx.active.ip);
@@ -2504,22 +2608,35 @@ async function cmdRouteServe() {
         rotateActive(ctx).catch(() => {});
       }
       if (!ctx.active && !ctx.rotating) {
-        const next = takeCleanNode(ctx);
-        if (next) activateNode(ctx, next, { initial: true });
+        activateQueuedHead(ctx).catch((e) => routerLog(`initial activation error: ${e.message}`));
+      }
+      const activeNode = ctx.active;
+      if (activeNode && !ctx.rotating && !activeNode.healthCheck) {
+        const due = (activeNode.healthFailures || 0) > 0 ? 5_000 : CFG.queueHealthMs;
+        if (Date.now() - (activeNode.healthAt || 0) >= due) {
+          probeNodeHealth(ctx, activeNode, "active")
+            .then((ok) => {
+              if (ok === false && ctx.active === activeNode && !ctx.rotating) {
+                routerLog(`active exit ${activeNode.ip || "?"} failed health check; rotating`);
+                rotateActive(ctx).catch((e) => routerLog(`rotation after health failure: ${e.message}`));
+              }
+            })
+            .catch(() => {});
+        }
       }
       for (const node of [...ctx.queue]) {
-        if (!nodeExited(node)) continue;
-        killNode(node);
-        ctx.nodes.delete(node.slot);
-        const at = ctx.queue.indexOf(node);
-        if (at !== -1) ctx.queue.splice(at, 1);
-        routerLog(`queued exit ${node.ip || "?"} went down; dropping`);
-        persistRouter(ctx);
-      }
-      if (!ctx.rotating) {
-        for (const node of [...ctx.queue]) {
-          if (nodeVerifiedFresh(node) || node.cleanProbe) continue;
-          verifyQueuedNode(ctx, node).catch(() => {});
+        if (nodeExited(node)) {
+          dropQueuedNode(ctx, node, "went down");
+          continue;
+        }
+        if (node.healthCheck || node.cleanProbe || node.activating) continue;
+        const due = (node.healthFailures || 0) > 0 ? 5_000 : CFG.queueHealthMs;
+        if (Date.now() - (node.healthAt || 0) >= due) {
+          probeNodeHealth(ctx, node, "queued")
+            .then((ok) => {
+              if (ok === false) dropQueuedNode(ctx, node, "failed health check");
+            })
+            .catch(() => {});
         }
       }
       for (const node of [...ctx.retiring]) {
@@ -3852,6 +3969,9 @@ export const __routerTest = {
   parseEnvFile,
   parseRetryAfterValue,
   nodeVerifiedFresh,
+  nodeUsable,
+  traceMatchesNode,
+  nodeStillClean,
 };
 
 const directRun = !EMBEDDED && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF);

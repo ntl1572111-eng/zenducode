@@ -30,9 +30,11 @@ function listen(server) {
 async function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zenducode-router-smoke-"));
   let mode = { status: 200, headers: {}, body: '{"choices":[{"message":{"content":"ok"}}]}' };
+  let upstreamHits = 0;
   const upstream = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
+      upstreamHits++;
       res.writeHead(mode.status, { "content-type": "application/json", ...mode.headers });
       res.end(mode.body);
     });
@@ -142,6 +144,62 @@ async function main() {
   assert.equal(t.nodeVerifiedFresh({ verifiedAt: 0 }), false);
   assert.equal(t.nodeVerifiedFresh({ verifiedAt: Date.now() }), true);
   assert.equal(t.nodeVerifiedFresh({ verifiedAt: Date.now() - 600_000 }), false);
+
+  // A long-idle standby stays usable while its tunnel health check is passing, even after its
+  // quota verification is old; activation re-probes quota instead of re-probing every TTL.
+  const liveNode = (extra = {}) => ({
+    slot: 0,
+    port: proxyPort,
+    ip: "198.51.100.7",
+    proc: { exitCode: null },
+    exitedFlag: false,
+    killed: false,
+    verifiedAt: Date.now() - 600_000,
+    healthOk: true,
+    healthAt: Date.now(),
+    ...extra,
+  });
+  assert.equal(t.nodeUsable(liveNode()), true);
+  assert.equal(t.nodeUsable(liveNode({ healthOk: undefined })), false);
+  assert.equal(t.nodeUsable(liveNode({ verifiedAt: 0 })), false);
+  assert.equal(t.nodeUsable(liveNode({ killed: true })), false);
+  assert.equal(t.traceMatchesNode({ ip: "198.51.100.7", warp: "on" }, liveNode()), true);
+  assert.equal(t.traceMatchesNode({ ip: "198.51.100.8", warp: "on" }, liveNode()), false);
+  assert.equal(t.traceMatchesNode({ ip: "198.51.100.7", warp: "off" }, liveNode()), false);
+  assert.equal(t.traceMatchesNode(null, liveNode()), false);
+
+  // Fresh quota + healthy tunnel skips the upstream probe; long-idle entries re-verify quota
+  // exactly when they are about to be activated.
+  const qctx = makeCtx();
+  qctx.spent = new Set();
+  qctx.quota.alive = true;
+  mode = { status: 200, headers: {}, body: '{"choices":[{"message":{"content":"ok"}}]}' };
+  const freshNode = liveNode({ verifiedAt: Date.now(), healthOk: true });
+  let hitsBefore = upstreamHits;
+  assert.equal(await t.nodeStillClean(qctx, freshNode), true);
+  assert.equal(upstreamHits, hitsBefore, "fresh clean standby should not spend an extra probe");
+  const staleNode = liveNode({ verifiedAt: Date.now() - 600_000, healthOk: true });
+  hitsBefore = upstreamHits;
+  assert.equal(await t.nodeStillClean(qctx, staleNode), true);
+  assert.equal(upstreamHits, hitsBefore + 1);
+  assert.ok(Date.now() - staleNode.verifiedAt < 2_000, "activation probe must refresh verifiedAt");
+  assert.equal(staleNode.healthOk, true);
+  const unknownHealth = liveNode({ verifiedAt: Date.now(), healthOk: undefined });
+  hitsBefore = upstreamHits;
+  assert.equal(await t.nodeStillClean(qctx, unknownHealth), true);
+  assert.equal(upstreamHits, hitsBefore + 1, "unknown tunnel health must be re-checked");
+  mode = {
+    status: 429,
+    headers: { "retry-after": "900" },
+    body: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}',
+  };
+  qctx.quota.alive = true;
+  qctx.probeCooldownUntil = 0;
+  qctx.dryStreak = 0;
+  const spentNode = liveNode({ ip: "198.51.100.99", verifiedAt: Date.now() - 600_000, healthOk: true });
+  assert.equal(await t.nodeStillClean(qctx, spentNode), false);
+  assert.equal(qctx.spent.has("198.51.100.99"), true);
+  assert.equal(qctx.quota.alive, false);
 
   // Deadline-bound IP wait: an unreachable proxy with a short wait returns promptly.
   const started = Date.now();

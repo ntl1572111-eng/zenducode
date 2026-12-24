@@ -393,6 +393,15 @@ This box has a fresh network identity and is the right place to close the remain
   2.5s registration loop. Dry pool probe cooldowns remain bounded by `ZENDU_QUOTA_RECHECK_MS`.
   Registration concurrency also stays at 1 while the pool is reporting dry, so a dry window
   does not burn a whole batch of fresh exits on every probe cooldown.
+- Long-idle queued exits (`helper.mjs`): cheap Cloudflare trace health checks every
+  `ZENDU_QUEUE_HEALTH_MS` (default 30s, no upstream quota spent) for queued and active exits;
+  two consecutive failures or an exit-IP change drop a standby (or rotate a dead active) and
+  refill. Quota is not re-probed on a timer while queued (avoids burning the free daily
+  request bucket); when an idle standby older than `ZENDU_QUEUE_VERIFY_TTL_MS` is picked for
+  activation, `nodeStillClean` probes its own quota once and drops it if spent. `/status`
+  `clean`/`standby`/`cleanQueueSize` reflect health-confirmed usable standby entries;
+  per-entry `healthy`/`quotaFresh`/`healthAt` are exposed. Startup no longer promotes an
+  adopted queue entry blindly and drops legacy unverified queue entries for refill.
 - `waitIpChange` respects its deadline and sleeps at most the remaining time; smoke-reset now
   finishes in ~1.2s instead of timing out at 12s (also avoids touching a host `warp-cli`).
 - Rootless/Windows: `killEngines` uses `taskkill` on Windows; usque extraction falls back to

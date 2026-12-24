@@ -123,7 +123,13 @@ kernel modules, no system packages; `usque` downloads into `<state>/bin` on firs
   Registration throttling from Cloudflare (HTTP 429/1015 or a non-JSON register error) gets a
   separate shared exponential backoff with provisioning concurrency reduced to one.
   API/CLI `POST /quota` reports update the displayed state without stalling the standby queue.
-  Stale standby exits are re-probed before activation.
+- Long-idle standbys stay safe: every queued exit gets a cheap Cloudflare trace health check
+  every `ZENDU_QUEUE_HEALTH_MS` (default 30s, no upstream quota spent). Two consecutive trace
+  failures or an exit-IP change drop and replace it. Quota freshness (`verifiedAt`) is not
+  re-probed in a timer loop; when a standby older than `ZENDU_QUEUE_VERIFY_TTL_MS` is actually
+  picked for activation (or the active exit), its own one-token quota probe runs first and a
+  spent exit is skipped, never activated. Queued entries only advertise `clean`/standby after
+  health is confirmed; initial activation after a restart also verifies before switching.
 - The router state is `<state>/router.json`, logs in `<state>/router.log`, slot configs in
   `<state>/queue/slot-*/config-*.json` (pruned to the newest two per slot).
 - Control API: `GET /status` (includes live quota state, `pool` dry/backoff state and the clean
@@ -147,7 +153,9 @@ Flags: `--host`, `--port`, `--model`, `--api-key`. Environment: `ZENDU_API_HOST`
 `ZENDU_API_DRY_WAIT_MAX_S` (default 7200), `ZENDU_API_DRY_ROTATIONS` (default 3; per-request
 long-window rotation cap before holding), `ZENDU_API_ROTATE_SHORT_MS` (default 30000; router
 rotate wait before falling back to the quota hold), `ZENDU_ROUTE_WAIT_MS` (default 120000;
-router start wait), `ZENDU_QUEUE_VERIFY_TTL_MS` (default 120000; standby probe freshness).
+router start wait), `ZENDU_QUEUE_VERIFY_TTL_MS` (default 120000; quota freshness before an
+activation re-probe), `ZENDU_QUEUE_HEALTH_MS` (default 30000; trace liveness health check for
+active and queued exits).
 
 OpenAI-compatible:
 
