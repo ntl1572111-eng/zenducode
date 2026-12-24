@@ -391,6 +391,8 @@ This box has a fresh network identity and is the right place to close the remain
 - Registration throttling (Cloudflare 1015, HTTP 429, non-JSON register errors) gets a shared
   exponential backoff (15s doubling, capped 300s, concurrency reduced to 1) instead of a tight
   2.5s registration loop. Dry pool probe cooldowns remain bounded by `ZENDU_QUOTA_RECHECK_MS`.
+  Registration concurrency also stays at 1 while the pool is reporting dry, so a dry window
+  does not burn a whole batch of fresh exits on every probe cooldown.
 - `waitIpChange` respects its deadline and sleeps at most the remaining time; smoke-reset now
   finishes in ~1.2s instead of timing out at 12s (also avoids touching a host `warp-cli`).
 - Rootless/Windows: `killEngines` uses `taskkill` on Windows; usque extraction falls back to
@@ -399,8 +401,10 @@ This box has a fresh network identity and is the right place to close the remain
 - API (`api.mjs`): 429s rotate immediately to a confirmed clean standby and retry, bounded per
   request (`ZENDU_API_DRY_ROTATIONS`, default 3 on long retry-after windows), otherwise hold in
   `waitForQuota` and wake on alive/clean standby/new window; unknown legacy status fields never
-  count as alive; client aborts cancel holds and shared rotations; chunked/length response
-  truncation, TLS SNI for IP hosts, IPv4/IPv6 hosts and body limits hardened.
+  count as alive; client aborts cancel holds and shared rotations; requests arriving while the
+  router has no active exit (cold start or pool-wide dry) hold instead of timing out on the
+  front port; chunked/length response truncation, TLS SNI for IP hosts, IPv4/IPv6 hosts and
+  body limits hardened.
 - Installers (`install.sh`, `install.ps1`): fixed `--help` flag truncation and stray `# #`
   headers/comments, corrected `ZENDU_QUEUE_PROBE` comment, and made router warm-up non-blocking
   (`route-ensure --no-wait`) so a dry pool never stalls install.

@@ -1876,7 +1876,9 @@ function reconcileQueue(ctx) {
     const have = activeCount + ctx.queue.length + ctx.pending.size + Math.max(incoming, activeCount ? 0 : 0);
     const target = want + (incoming && !activeCount ? 0 : 0);
     if (have >= target) return;
-    const maxConcurrency = ctx.registerBackoffMs > 0 ? 1 : CFG.queueConcurrency;
+    // While the pool is dry or registrations are throttled, probe one identity at a time so a
+    // dry window does not burn a batch of fresh exits on every cooldown.
+    const maxConcurrency = ctx.registerBackoffMs > 0 || (ctx.dryStreak || 0) > 0 ? 1 : CFG.queueConcurrency;
     if (ctx.pending.size >= maxConcurrency) return;
     if (ctx.nodes.has(slot) || ctx.pending.has(slot)) continue;
     provisionSlot(ctx, slot);
