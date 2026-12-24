@@ -9,7 +9,7 @@
 # Node.js.
 #
 # Flags (when running the file directly):
-#   -Tag <tag>       release tag with the engine asset      (default: v1.2)
+#   -Tag <tag>       release tag with the engine asset      (default: v1.3)
 #   -Token <pat>     GitHub token for a private repo
 #   -Dir <path>      engine install directory
 #   -StateDir <path> state directory (router state, usque, logs)
@@ -19,7 +19,7 @@
 #   -Help
 [CmdletBinding()]
 param(
-  [string]$Tag = "v1.2",
+  [string]$Tag = "v1.3",
   [string]$Token = $env:GH_TOKEN,
   [string]$Dir = "",
   [string]$StateDir = "",

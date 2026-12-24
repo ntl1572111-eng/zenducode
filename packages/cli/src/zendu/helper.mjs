@@ -48,7 +48,7 @@ const SELF = EMBEDDED ? process.execPath : fileURLToPath(import.meta.url);
 function spawnSelf(args, opts) {
   return EMBEDDED ? spawn(SELF, args, opts) : spawn(process.execPath, [SELF, ...args], opts);
 }
-const VERSION = "1.2";
+const VERSION = "1.3";
 
 /* ------------------------------------------------------------------ config */
 

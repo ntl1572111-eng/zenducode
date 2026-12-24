@@ -1,6 +1,6 @@
-# ZenduCode handoff — 2026-12-22 (v1.2)
+# ZenduCode handoff — 2026-12-22 (v1.3)
 
-## v1.2 summary
+## v1.3 summary
 
 - `reset --force` / `-f` aliases parsed; corrupt/empty `reset.lock` removed; dead-PID, foreign
   and aged locks broken; force never waits on a prior reset. Reset rotation uses a bounded

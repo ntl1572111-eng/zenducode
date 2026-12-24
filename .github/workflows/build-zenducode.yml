@@ -234,7 +234,7 @@ jobs:
 
       - name: Publish assets to release
         env:
-          RELEASE_TAG: v1.2
+          RELEASE_TAG: v1.3
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu

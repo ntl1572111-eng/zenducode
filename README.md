@@ -270,7 +270,7 @@ journalctl -u zenducode-api -f
 Engine and embedded web UI are built on GitHub Actions
 (`.github/workflows/build-zenducode.yml`, `workflow_dispatch`) for `linux-x64`, `linux-arm64`
 and `windows-x64`. The `publish` job uploads `zenducode-linux-x64`, `zenducode-linux-arm64`,
-`zenducode-windows-x64.exe` and their `.sha256` files to release `v1.2` with `--clobber`.
+`zenducode-windows-x64.exe` and their `.sha256` files to release `v1.3` with `--clobber`.
 
 ## Update
 

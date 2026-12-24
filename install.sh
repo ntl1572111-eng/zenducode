@@ -10,7 +10,7 @@
 # first run, so no system packages, no kernel modules, no Node.js, no sudo.
 #
 # Flags (when running the file directly):
-#   --tag <tag>          release tag with the engine assets     (default: v1.2)
+#   --tag <tag>          release tag with the engine assets     (default: v1.3)
 #   --local <path>       use a local engine binary instead of downloading
 #   --token <pat>        GitHub token for a private repo (or set GH_TOKEN / ZENDUCODE_TOKEN)
 #   --dir <path>         engine install directory
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 REPO="${ZENDUCODE_REPO:-ntl1572111-eng/zenducode}"
-TAG="${ZENDUCODE_TAG:-v1.2}"
+TAG="${ZENDUCODE_TAG:-v1.3}"
 TOKEN="${GH_TOKEN:-${ZENDUCODE_TOKEN:-}}"
 LOCAL_BINARY=""
 WANT_SERVICE=0
