@@ -135,6 +135,20 @@ async function main() {
   t.updateRouterQuota(ctx, { alive: false, retryAfter: 3600, status: 429, model: "m" }, { source: "queue-probe" });
   assert.ok(ctx.dryStreak >= 3);
   assert.ok(ctx.probeCooldownUntil <= Date.now() + 121_000);
+  // An inconclusive CLI/API probe must keep the known dry window and pool cooldown intact.
+  t.updateRouterQuota(ctx, { alive: false, retryAfter: 3600, status: 429, model: "m" }, { source: "queue-probe" });
+  const dryUntil = ctx.quota.until;
+  const dryRetryAfter = ctx.quota.retryAfter;
+  const dryCooldown = ctx.probeCooldownUntil;
+  const dryStreak = ctx.dryStreak;
+  t.updateRouterQuota(ctx, { alive: null, status: 0, message: "timeout" }, { source: "cli" });
+  assert.equal(ctx.quota.alive, false, "inconclusive report must not clear known dry quota");
+  assert.equal(ctx.quota.retryAfter, dryRetryAfter);
+  assert.equal(ctx.quota.until, dryUntil);
+  assert.equal(ctx.probeCooldownUntil, dryCooldown);
+  assert.equal(ctx.dryStreak, dryStreak);
+  t.updateRouterQuota(ctx, { alive: null, status: 0, message: "timeout" }, { source: "queue-probe" });
+  assert.equal(ctx.quota.alive, false, "inconclusive probe must not clear known dry quota");
   t.updateRouterQuota(ctx, { alive: true, status: 200, model: "m" }, { source: "queue-probe" });
   assert.equal(ctx.quota.alive, true);
   assert.equal(ctx.dryStreak, 0);

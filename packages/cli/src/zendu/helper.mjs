@@ -2087,6 +2087,10 @@ function updateRouterQuota(ctx, detail, { source = "router" } = {}) {
   const retryAfter = Math.max(0, Number(detail?.retryAfter || 0));
   const alive = detail?.alive === true ? true : detail?.alive === false ? false : null;
   const prior = ctx.quota || {};
+  // An inconclusive probe (timeout/client disconnect, alive=null) must not erase a quota
+  // window already learned from a real 429; otherwise the API falls back to a 5s hold and
+  // churns rotations while the pool is known dry.
+  if (alive === null && prior.alive !== null) return ctx.quota;
   const changed = prior.alive !== alive || prior.retryAfter !== retryAfter;
   // API/CLI 429s describe one request on the active exit. They update the displayed quota and
   // wake waiters when alive again, but only router probes may pause queue provisioning;
