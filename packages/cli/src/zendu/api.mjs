@@ -1254,6 +1254,32 @@ Environment:
         if (isAbort(e) || signal?.aborted) return { aborted: true };
       }
       if (signal?.aborted) return { aborted: true };
+      // A router with no active exit (cold start, or pool-wide quota dry with no clean standby)
+      // would otherwise queue this TCP connection on the front port until proxyRequest times out.
+      // Hold it through the same quota-window logic instead, and rotate when a clean exit appears.
+      try {
+        const rst = await route.status(signal);
+        if (rst && rst.ready === false) {
+          if (!DRY_WAIT) {
+            return { error: { status: 429, message: "no clean exit ready yet" } };
+          }
+          log("router has no active exit yet; holding request");
+          const held = await holdUntilReady({ retryAfter: Number(rst.quota?.retryAfter || 5) });
+          if (held.aborted) return { aborted: true };
+          if (!held.ok) return { error: { status: 429, message: "no clean exit ready yet" } };
+          try {
+            const again = await route.status(signal);
+            if (again && again.ready === false) {
+              await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS, signal });
+            }
+          } catch (e) {
+            if (isAbort(e) || signal?.aborted) return { aborted: true };
+          }
+          continue;
+        }
+      } catch (e) {
+        if (isAbort(e) || signal?.aborted) return { aborted: true };
+      }
       let res;
       try {
         res = await proxyRequest({

@@ -194,6 +194,7 @@ const upstreamServer = http.createServer((req, res) => {
 const router = {
   rotations: 0,
   ip: "203.0.113.10",
+  ready: true,
   queueLength: 1,
   queueVerifiedAt: 1700000000000,
   quota: { alive: null, retryAfter: 0, until: 0, checkedAt: 0, model: null, source: null, status: 0, message: "" },
@@ -227,8 +228,8 @@ const controlServer = http.createServer((req, res) => {
     }
     const q = router.quota;
     return send(200, {
-      ready: true,
-      ip: router.ip,
+      ready: router.ready,
+      ip: router.ready ? router.ip : null,
       proxyPort,
       controlPort: router.controlPort,
       rotations: router.rotations,
@@ -683,6 +684,30 @@ async function main() {
     assert.equal(wokeStandby.res.status, 200, `standby wake failed: ${wokeStandby.text}\n${logs}`);
     assert.ok(Date.now() - wokeStandbyStart < 2_000, "held request did not wake promptly on standby");
     assert.ok(router.rotations > rotBeforeWake, "standby wake must rotate to the clean exit");
+
+    // Router with no active exit (cold/dry pool): hold instead of letting the front-port queue
+    // time out; a clean standby appearing wakes the request and rotates.
+    resetRouterQuota();
+    router.ready = false;
+    router.queueLength = 0;
+    const rotBeforeNoActive = router.rotations;
+    let noActiveDone = false;
+    const noActivePending = postJson(
+      apiPort,
+      "/v1/chat/completions",
+      { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "hold for active" }] },
+      authHeaders,
+    ).then((r) => {
+      noActiveDone = true;
+      return r;
+    });
+    await sleep(700);
+    assert.equal(noActiveDone, false, "request on a router without an active exit must hold");
+    router.ready = true;
+    router.queueLength = 1;
+    const wokeNoActive = await withTimeout(noActivePending, 3_000, "no-active wake");
+    assert.equal(wokeNoActive.res.status, 200, `no-active wake failed: ${wokeNoActive.text}\n${logs}`);
+    assert.ok(router.rotations > rotBeforeNoActive, "no-active wake must rotate to the clean exit");
 
     // Legacy /status (no quota/queue/standby): unknown is not alive; no tight rotation storm,
     // and a client disconnect during hold returns promptly.
