@@ -138,6 +138,11 @@ async function main() {
   assert.equal(ctx.dryStreak, 0);
   assert.equal(ctx.probeCooldownUntil, 0);
 
+  // Standby freshness is per-exit and time-bounded; adopted/unverified queue entries are stale.
+  assert.equal(t.nodeVerifiedFresh({ verifiedAt: 0 }), false);
+  assert.equal(t.nodeVerifiedFresh({ verifiedAt: Date.now() }), true);
+  assert.equal(t.nodeVerifiedFresh({ verifiedAt: Date.now() - 600_000 }), false);
+
   // Deadline-bound IP wait: an unreachable proxy with a short wait returns promptly.
   const started = Date.now();
   const ip = await t.waitIpChange(null, "http://127.0.0.1:9", 100);

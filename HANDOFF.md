@@ -385,7 +385,9 @@ This box has a fresh network identity and is the right place to close the remain
 - Router (`helper.mjs`): API/CLI `POST /quota` reports update displayed quota but no longer
   drive the pool dry streak, provisioning cooldown, or standby validity; only router probe
   sources do. `/status` now exposes `queue` entries with `verifiedAt`/`clean`, `pool` dry and
-  register-backoff fields, and `quota`/`standby` details.
+  register-backoff fields, and `quota`/`standby` details. `verifiedAt` is persisted across
+  router restarts; adopted/stale queue entries report `clean:false` and are re-probed (or
+  dropped) in the background instead of being advertised to the API as clean standby.
 - Registration throttling (Cloudflare 1015, HTTP 429, non-JSON register errors) gets a shared
   exponential backoff (15s doubling, capped 300s, concurrency reduced to 1) instead of a tight
   2.5s registration loop. Dry pool probe cooldowns remain bounded by `ZENDU_QUOTA_RECHECK_MS`.

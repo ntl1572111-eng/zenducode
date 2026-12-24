@@ -1732,7 +1732,15 @@ function proxyPortOf(proxy) {
 function persistRouter(ctx) {
   const rec = (n) =>
     n
-      ? { slot: n.slot, port: n.port, ip: n.ip, pid: n.pid || null, cfgPath: n.cfgPath || null, status: n.status || null }
+      ? {
+          slot: n.slot,
+          port: n.port,
+          ip: n.ip,
+          pid: n.pid || null,
+          cfgPath: n.cfgPath || null,
+          status: n.status || null,
+          verifiedAt: n.verifiedAt || 0,
+        }
       : null;
   try {
     writeJson(
@@ -2132,6 +2140,7 @@ function startControlServer(ctx) {
       if (req.method === "GET" && url.pathname === "/status") {
         const a = ctx.active;
         const now = Date.now();
+        const cleanQueue = ctx.queue.filter((n) => nodeVerifiedFresh(n));
         return send(200, {
           ready: Boolean(a && !a.killed && !nodeExited(a)),
           ip: a?.ip ?? null,
@@ -2141,16 +2150,17 @@ function startControlServer(ctx) {
           pid: process.pid,
           generation: a?.id ?? null,
           rotations: ctx.rotations,
-          standby: ctx.queue.length > 0,
-          standbyIp: ctx.queue[0]?.ip ?? null,
+          standby: cleanQueue.length > 0,
+          standbyIp: cleanQueue[0]?.ip ?? null,
           queue: ctx.queue.map((n) => ({
             slot: n.slot,
             port: n.port,
             ip: n.ip,
             verifiedAt: n.verifiedAt || null,
-            clean: true,
+            clean: nodeVerifiedFresh(n),
           })),
           queueSize: ctx.queue.length,
+          cleanQueueSize: cleanQueue.length,
           targetQueue: CFG.queueSize,
           provisioning: ctx.pending.size,
           starting: !a && !ctx.rotating,
@@ -2217,28 +2227,62 @@ function startControlServer(ctx) {
   return server;
 }
 
-async function nodeStillClean(ctx, node) {
+function nodeVerifiedFresh(node) {
   if (!CFG.queueProbe) return true;
   // Freshness is about this exit's own verified probe, not a quota report made through some
   // other (possibly already rotated-away) exit by the API or CLI.
-  const fresh = node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs;
-  if (fresh) return true;
-  const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
-  if (verdict.alive === true) {
-    node.verifiedAt = Date.now();
-    if (ctx.quota.alive !== true) updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
-    return true;
+  return Boolean(node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs);
+}
+
+function nodeStillClean(ctx, node) {
+  if (nodeVerifiedFresh(node)) return Promise.resolve(true);
+  if (node.cleanProbe) return node.cleanProbe;
+  node.cleanProbe = (async () => {
+    const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
+    if (verdict.alive === true) {
+      node.verifiedAt = Date.now();
+      if (ctx.quota.alive !== true) updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
+      return true;
+    }
+    if (verdict.alive === false) {
+      if (node.ip) ctx.spent.add(node.ip);
+      updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
+      routerLog(
+        `queued exit ${node.ip || "?"} is spent at rotation${verdict.retryAfter ? ` retry-after=${verdict.retryAfter}s` : ""}; skipping`,
+      );
+    } else {
+      routerLog(
+        `queued exit ${node.ip || "?"} could not be verified at rotation: ${verdict.error || "probe failed"}; skipping`,
+      );
+    }
+    return false;
+  })().finally(() => {
+    node.cleanProbe = null;
+  });
+  return node.cleanProbe;
+}
+
+async function verifyQueuedNode(ctx, node) {
+  try {
+    if (ctx.stopping || ctx.rotating) return;
+    if (!ctx.queue.includes(node) || nodeExited(node) || node.killed) return;
+    const stillClean = await nodeStillClean(ctx, node);
+    if (ctx.stopping) return;
+    if (!ctx.queue.includes(node)) return;
+    if (!stillClean || nodeExited(node) || node.killed) {
+      const at = ctx.queue.indexOf(node);
+      if (at !== -1) ctx.queue.splice(at, 1);
+      ctx.nodes.delete(node.slot);
+      killNode(node);
+      routerLog(`queued exit ${node.ip || "?"} failed re-verification; dropped`);
+      persistRouter(ctx);
+      reconcileQueue(ctx);
+    } else {
+      persistRouter(ctx);
+    }
+  } catch (e) {
+    routerLog(`queued verify error: ${e.message}`);
   }
-  if (verdict.alive === false) {
-    if (node.ip) ctx.spent.add(node.ip);
-    updateRouterQuota(ctx, verdict, { source: "rotate-probe" });
-    routerLog(
-      `queued exit ${node.ip || "?"} is spent at rotation${verdict.retryAfter ? ` retry-after=${verdict.retryAfter}s` : ""}; skipping`,
-    );
-  } else {
-    routerLog(`queued exit ${node.ip || "?"} could not be verified at rotation: ${verdict.error || "probe failed"}; skipping`);
-  }
-  return false;
 }
 
 function rotateActive(ctx, opts = {}) {
@@ -2356,6 +2400,7 @@ function adoptSavedNodes(ctx) {
       retiredAt: 0,
       killed: false,
       status,
+      verifiedAt: Number(rec.verifiedAt || 0),
     };
     ctx.nodes.set(node.slot, node);
     return node;
@@ -2468,6 +2513,12 @@ async function cmdRouteServe() {
         if (at !== -1) ctx.queue.splice(at, 1);
         routerLog(`queued exit ${node.ip || "?"} went down; dropping`);
         persistRouter(ctx);
+      }
+      if (!ctx.rotating) {
+        for (const node of [...ctx.queue]) {
+          if (nodeVerifiedFresh(node) || node.cleanProbe) continue;
+          verifyQueuedNode(ctx, node).catch(() => {});
+        }
       }
       for (const node of [...ctx.retiring]) {
         const age = Date.now() - (node.retiredAt || 0);
@@ -3798,6 +3849,7 @@ export const __routerTest = {
   probeUpstreamDetailed,
   parseEnvFile,
   parseRetryAfterValue,
+  nodeVerifiedFresh,
 };
 
 const directRun = !EMBEDDED && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF);
