@@ -132,49 +132,56 @@ async function main() {
   });
   const upstreamPort = await listen(upstream);
 
-  let proxyHits = 0;
-  const proxy = net.createServer((client) => {
-    proxyHits++;
-    let head = Buffer.alloc(0);
-    const onData = (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      const end = head.indexOf("\r\n\r\n");
-      if (end === -1) return;
-      client.removeListener("data", onData);
-      const lines = head.subarray(0, end).toString("latin1").split("\r\n");
-      const line = lines[0] || "";
-      const connect = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);
-      const absolute = /^([A-Z]+)\s+http:\/\/[^/\s]+(\/[^\s]*)?\s+HTTP\/(1\.[01])$/i.exec(line);
-      if (!connect && !absolute) {
-        client.end("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
-        return;
-      }
-      const rest = head.subarray(end + 4);
-      const target = net.connect({ host: "127.0.0.1", port: upstreamPort });
-      target.on("connect", () => {
-        if (connect) {
-          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-          if (rest.length) target.write(rest);
-        } else {
-          lines[0] = `${absolute[1]} ${absolute[2] || "/"} HTTP/${absolute[3]}`;
-          const rewritten = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
-          target.write(rest.length ? Buffer.concat([rewritten, rest]) : rewritten);
+  const proxyCounts = { a: 0, b: 0 };
+  function makeProxy(label) {
+    return net.createServer((client) => {
+      proxyCounts[label]++;
+      let head = Buffer.alloc(0);
+      const onData = (chunk) => {
+        head = Buffer.concat([head, chunk]);
+        const end = head.indexOf("\r\n\r\n");
+        if (end === -1) return;
+        client.removeListener("data", onData);
+        client.pause();
+        const lines = head.subarray(0, end).toString("latin1").split("\r\n");
+        const line = lines[0] || "";
+        const connect = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);
+        const absolute = /^([A-Z]+)\s+http:\/\/[^/\s]+(\/[^\s]*)?\s+HTTP\/(1\.[01])$/i.exec(line);
+        if (!connect && !absolute) {
+          client.end("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+          return;
         }
-        client.pipe(target);
-        target.pipe(client);
-        client.resume();
-      });
-      target.on("error", () => client.destroy());
-      client.on("error", () => target.destroy());
-      client.on("close", () => target.destroy());
-      target.on("close", () => client.destroy());
-    };
-    client.on("data", onData);
-    client.on("error", () => {});
-  });
+        const rest = head.subarray(end + 4);
+        const target = net.connect({ host: "127.0.0.1", port: upstreamPort });
+        target.on("connect", () => {
+          if (connect) {
+            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (rest.length) target.write(rest);
+          } else {
+            lines[0] = `${absolute[1]} ${absolute[2] || "/"} HTTP/${absolute[3]}`;
+            const rewritten = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
+            target.write(rest.length ? Buffer.concat([rewritten, rest]) : rewritten);
+          }
+          client.pipe(target);
+          target.pipe(client);
+          client.resume();
+        });
+        target.on("error", () => client.destroy());
+        client.on("error", () => target.destroy());
+        client.on("close", () => target.destroy());
+        target.on("close", () => client.destroy());
+      };
+      client.on("data", onData);
+      client.on("error", () => {});
+    });
+  }
+  const proxy = makeProxy("a");
   const proxyPort = await listen(proxy);
+  const proxy2 = makeProxy("b");
+  const proxy2Port = await listen(proxy2);
 
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+  const proxy2Url = `http://127.0.0.1:${proxy2Port}`;
   try {
     // Proxied streaming fetch preserves status/headers/body bytes and client headers.
     const body = JSON.stringify({ stream: true, messages: [{ role: "user", content: "hi" }] });
@@ -194,7 +201,7 @@ async function main() {
     assert.ok(text.includes('"hel"') && text.includes('"lo"'), "stream body truncated");
     assert.ok(text.includes("[DONE]"), "stream body missing DONE");
     assert.equal(upstreamHits, 1);
-    assert.ok(proxyHits >= 1, "transport bypassed the configured route proxy");
+    assert.ok(proxyCounts.a >= 1, "transport bypassed the configured route proxy");
     assert.equal(lastRequest.method, "POST");
     assert.equal(lastRequest.raw, body);
     assert.match(String(lastRequest.url), /\/v1\/chat\/completions$/);
@@ -215,6 +222,38 @@ async function main() {
     let errText = "";
     for await (const chunk of errRes.stream) errText += chunk.toString();
     assert.ok(errText.includes("bad gateway mock"));
+
+    // Switching proxy ports takes effect on the next fetch: no pooled socket may bypass it.
+    const switchA = proxyCounts.a;
+    const switchB = proxyCounts.b;
+    for (const [label, url, expect] of [
+      ["b", proxy2Url, "b"],
+      ["a", proxyUrl, "a"],
+      ["b", proxy2Url, "b"],
+    ]) {
+      const beforeA = proxyCounts.a;
+      const beforeB = proxyCounts.b;
+      const switched = await transport.bunFetchRequest({
+        targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+        method: "POST",
+        headers: fpHeaders,
+        body: "{}",
+        proxyUrl: url,
+        timeoutMs: 8_000,
+      });
+      assert.equal(switched.status, 200, `proxy switch ${label} failed`);
+      for await (const chunk of switched.stream) {
+        void chunk;
+      }
+      if (expect === "b") {
+        assert.equal(proxyCounts.b, beforeB + 1, `proxy switch ${label} did not use proxy b`);
+        assert.equal(proxyCounts.a, beforeA, `proxy switch ${label} leaked through proxy a`);
+      } else {
+        assert.equal(proxyCounts.a, beforeA + 1, `proxy switch ${label} did not use proxy a`);
+        assert.equal(proxyCounts.b, beforeB, `proxy switch ${label} leaked through proxy b`);
+      }
+    }
+    assert.ok(proxyCounts.a > switchA || proxyCounts.b > switchB, "proxy switch counter did not move");
 
     // Client abort tears down the sidecar request and upstream stream promptly.
     const ac = new AbortController();
@@ -241,6 +280,7 @@ async function main() {
     transport.shutdownTransports();
     await sleep(150);
     await new Promise((resolve) => proxy.close(resolve));
+    await new Promise((resolve) => proxy2.close(resolve));
     await new Promise((resolve) => upstream.close(resolve));
   }
   console.log("smoke-transport ok");

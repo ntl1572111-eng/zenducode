@@ -64,6 +64,7 @@ async function main() {
       const end = head.indexOf("\r\n\r\n");
       if (end === -1) return;
       client.removeListener("data", onData);
+      client.pause();
       const lines = head.subarray(0, end).toString("latin1").split("\r\n");
       const line = lines[0] || "";
       const connect = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);

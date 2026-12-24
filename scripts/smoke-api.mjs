@@ -333,6 +333,7 @@ function makeFrontServer(key) {
       const idx = head.indexOf("\r\n\r\n");
       if (idx === -1) return;
       client.removeListener("data", onData);
+      client.pause();
       const headerBlock = head.subarray(0, idx).toString("latin1");
       const lines = headerBlock.split("\r\n");
       const line = lines[0] || "";

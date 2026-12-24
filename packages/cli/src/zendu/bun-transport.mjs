@@ -329,6 +329,9 @@ const server = Bun.serve({
         method: opts.method || "POST",
         headers: opts.headers || {},
         signal: ac.signal,
+        // No pooled sockets: a proxy/route change must take effect on the very next fetch and
+        // responses must not pin themselves to a retired exit's tunnel.
+        keepalive: false,
       };
       if (opts.body !== undefined && opts.body !== null) init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
       if (opts.proxy) init.proxy = opts.proxy;
@@ -690,7 +693,9 @@ function directFetch({ targetUrl, method = "POST", headers = {}, body = null, pr
       }
     }, Math.max(1000, Number(timeoutMs) || 120_000));
 
-    const init = { method, headers, signal: ac.signal };
+    // Keepalive pooling keys on the target origin, not the proxy, so a pooled socket would
+    // ignore a proxyPort change and keep riding a retired route. Open one socket per fetch.
+    const init = { method, headers, signal: ac.signal, keepalive: false };
     if (body !== undefined && body !== null) init.body = typeof body === "string" ? body : JSON.stringify(body);
     if (proxyUrl) init.proxy = proxyUrl;
     Promise.resolve()
@@ -752,6 +757,9 @@ function directFetch({ targetUrl, method = "POST", headers = {}, body = null, pr
         });
         out.on("close", () => {
           cleanup();
+          // Only an early client-side close needs to cancel the underlying fetch; a response
+          // that reached EOF has already released it.
+          if (out.writableFinished) return;
           try {
             source?.destroy();
           } catch {}
