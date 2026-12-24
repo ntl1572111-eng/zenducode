@@ -34,6 +34,9 @@ function runReset(stateDir, lockText) {
         ZENDU_ROUTE_BACKEND: "warp-cli",
         ZENDU_PROXY: "http://127.0.0.1:9",
         ZENDU_WAIT_MS: "100",
+        // Keep the test hermetic on developer machines that have warp-cli installed: the reset
+        // must break the lock and reach the legacy rotate path without touching real WARP.
+        PATH: "",
         ...(isScript ? { ZENDU_EMBEDDED: "0" } : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -72,7 +75,11 @@ async function main() {
       const dir = path.join(tmp, name);
       const r = await runReset(dir, lockText);
       assert.ok(r.out.includes('"step":"lock"'), `${name}: no lock step\n${r.out}`);
-      assert.ok(!/waiting for|already running/i.test(r.out), `${name}: reset waited on lock\n${r.out}`);
+      assert.ok(
+        !/waiting for it to finish|another reset (is|already)|already running/i.test(r.out),
+        `${name}: reset waited on lock\n${r.out}`,
+      );
+      assert.ok(r.ms < 6_000, `${name}: lock break took ${r.ms}ms\n${r.out}`);
       assert.ok(!fs.existsSync(path.join(dir, "reset.lock")), `${name}: lock left behind`);
       const log = path.join(dir, "zenducode.log");
       assert.ok(!fs.existsSync(log) || !/waiting for it to finish/i.test(fs.readFileSync(log, "utf8")), `${name}: waited in log`);

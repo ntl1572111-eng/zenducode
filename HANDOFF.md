@@ -379,3 +379,28 @@ This box has a fresh network identity and is the right place to close the remain
   background router fill (queue=2), `status`, `route --quiet`, `route-stop`, and API
   models/OpenAI/Anthropic/429-rotate against a mock upstream. Router queue/rotate/kill-usque
   behavior re-verified on the box with real `usque`.
+
+## 13. Quota/router/API/rootless fixes (2026-12-24)
+
+- Router (`helper.mjs`): API/CLI `POST /quota` reports update displayed quota but no longer
+  drive the pool dry streak, provisioning cooldown, or standby validity; only router probe
+  sources do. `/status` now exposes `queue` entries with `verifiedAt`/`clean`, `pool` dry and
+  register-backoff fields, and `quota`/`standby` details.
+- Registration throttling (Cloudflare 1015, HTTP 429, non-JSON register errors) gets a shared
+  exponential backoff (15s doubling, capped 300s, concurrency reduced to 1) instead of a tight
+  2.5s registration loop. Dry pool probe cooldowns remain bounded by `ZENDU_QUOTA_RECHECK_MS`.
+- `waitIpChange` respects its deadline and sleeps at most the remaining time; smoke-reset now
+  finishes in ~1.2s instead of timing out at 12s (also avoids touching a host `warp-cli`).
+- Rootless/Windows: `killEngines` uses `taskkill` on Windows; usque extraction falls back to
+  PowerShell `Expand-Archive`; `diskFree` checks the state-volume root; `doctor` probes web/API
+  ports instead of assuming systemd/`ss`.
+- API (`api.mjs`): 429s rotate immediately to a confirmed clean standby and retry, bounded per
+  request (`ZENDU_API_DRY_ROTATIONS`, default 3 on long retry-after windows), otherwise hold in
+  `waitForQuota` and wake on alive/clean standby/new window; unknown legacy status fields never
+  count as alive; client aborts cancel holds and shared rotations; chunked/length response
+  truncation, TLS SNI for IP hosts, IPv4/IPv6 hosts and body limits hardened.
+- Installers (`install.sh`, `install.ps1`): fixed `--help` flag truncation and stray `# #`
+  headers/comments, corrected `ZENDU_QUEUE_PROBE` comment, and made router warm-up non-blocking
+  (`route-ensure --no-wait`) so a dry pool never stalls install.
+- Tests: `scripts/smoke-api.mjs` expanded (925+ lines), `scripts/smoke-reset.mjs` hermetic,
+  new `scripts/smoke-router.mjs` unit checks; workflow runs all three on Linux and Windows.

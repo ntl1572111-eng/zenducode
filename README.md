@@ -24,9 +24,9 @@ The installer writes:
 
 The executable is self-contained: the engine, the rootless `usque` route router, the
 OpenAI/Anthropic API server, the watcher and all host helpers live inside it. No Node.js is
-required on the host. At the end the installer warms the rootless router, which downloads the
-userspace `usque` WARP client into `<state>/bin/usque` (no kernel module, no system service, no
-`warp-cli`).
+required on the host. At the end the installer starts the rootless router (non-blocking, so a
+temporarily dry pool never stalls the install), which downloads the userspace `usque` WARP
+client into `<state>/bin/usque` (no kernel module, no system service, no `warp-cli`).
 
 Use `--with-service` as root if you also want systemd units (`zenducode-router`,
 `zenducode-api`, `zenducode-web`, `zenducode-watch`, `zenducode-service`). The legacy system
@@ -117,13 +117,18 @@ kernel modules, no system packages; `usque` downloads into `<state>/bin` on firs
   quota is alive on that exit before it enters the queue. Set `ZENDU_QUEUE_PROBE=0` for
   trace-only verification.
 - The router tracks quota state reported by queue probes, rotation probes, the API and the CLI:
-  `alive`/`dry`, `retryAfter`, `until`, `dryStreak`. After repeated dry probes it pauses new
-  identity provisioning until a bounded recheck (`ZENDU_QUOTA_RECHECK_MS`), instead of burning
-  identities against a dry free tier. Stale standby exits are re-probed before activation.
+  `alive`/`dry`, `retryAfter`, `until`, `dryStreak`. Only router probe results drive the pool
+  dry streak: after repeated dry probes it pauses new identity provisioning until a bounded
+  recheck (`ZENDU_QUOTA_RECHECK_MS`), instead of burning identities against a dry free tier.
+  Registration throttling from Cloudflare (HTTP 429/1015 or a non-JSON register error) gets a
+  separate shared exponential backoff with provisioning concurrency reduced to one.
+  API/CLI `POST /quota` reports update the displayed state without stalling the standby queue.
+  Stale standby exits are re-probed before activation.
 - The router state is `<state>/router.json`, logs in `<state>/router.log`, slot configs in
   `<state>/queue/slot-*/config-*.json` (pruned to the newest two per slot).
-- Control API: `GET /status` (includes live quota state), `POST /rotate` (optional
-  `?timeoutMs=`), `POST /quota`, `POST /shutdown` on `127.0.0.1:40001`.
+- Control API: `GET /status` (includes live quota state, `pool` dry/backoff state and the clean
+  standby `queue`), `POST /rotate` (optional `?timeoutMs=`), `POST /quota`, `POST /shutdown` on
+  `127.0.0.1:40001`.
 
 Rotation is silent. When the engine's model call hits the quota line it rotates, waits a short
 settle, and sends the same call again on the fresh exit — no toast, no retry row, no failure text
@@ -139,7 +144,10 @@ zenducode api --port 4100 --api-key sk-local
 Flags: `--host`, `--port`, `--model`, `--api-key`. Environment: `ZENDU_API_HOST`,
 `ZENDU_API_PORT`, `ZENDU_API_KEY`, `ZENDU_API_MODEL`, `ZENDU_API_MAX_ROTATIONS` (default 1000),
 `ZENDU_API_DRY_WAIT` (default on; set `0` to surface quota errors instead of holding),
-`ZENDU_API_DRY_WAIT_MAX_S` (default 7200).
+`ZENDU_API_DRY_WAIT_MAX_S` (default 7200), `ZENDU_API_DRY_ROTATIONS` (default 3; per-request
+long-window rotation cap before holding), `ZENDU_API_ROTATE_SHORT_MS` (default 30000; router
+rotate wait before falling back to the quota hold), `ZENDU_ROUTE_WAIT_MS` (default 120000;
+router start wait), `ZENDU_QUEUE_VERIFY_TTL_MS` (default 120000; standby probe freshness).
 
 OpenAI-compatible:
 

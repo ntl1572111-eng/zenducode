@@ -42,11 +42,61 @@ const sleepAbortable = (ms, signal) =>
     }, Math.max(0, ms));
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+const abortError = () => {
+  const e = new Error("aborted");
+  e.name = "AbortError";
+  e.code = "ABORT_ERR";
+  return e;
+};
+const isAbort = (e) => e?.name === "AbortError" || e?.code === "ABORT_ERR";
+/** Wait for a promise, but resolve/reject promptly when the signal aborts. */
+const raceAbort = (promise, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      Promise.resolve(promise).catch(() => {});
+      reject(abortError());
+      return;
+    }
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      Promise.resolve(promise).catch(() => {});
+      reject(abortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (v) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
 const randomID = (prefix) => `${prefix}${crypto.randomBytes(12).toString("hex")}`;
 
 const QUOTA_RE =
-  /FreeUsageLimit|FreeLimit|free usage|usage limit|quota (exceeded|reached|exhausted)|limit reached|out of credits|insufficient (quota|credits|balance)/i;
-const isQuota = (status, text) => status === 402 || status === 429 || QUOTA_RE.test(text || "");
+  /FreeUsageLimit|FreeLimit|free usage|usage limit|quota (exceeded|reached|exhausted)|out of credits|insufficient (quota|credits|balance)/i;
+// Any 402/429 is a quota/limit reply. Other statuses only count when the body carries an
+// explicit quota marker; bare "limit reached" is too broad (context-length errors match it).
+const isQuota = (status, text) => status === 402 || status === 429 || (status >= 400 && QUOTA_RE.test(text || ""));
+
+function parseRetryAfter(value) {
+  if (value === undefined || value === null || value === "") return 0;
+  const raw = String(value).trim();
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds);
+  const when = Date.parse(raw);
+  if (Number.isFinite(when)) return Math.max(0, Math.ceil((when - Date.now()) / 1000));
+  return 0;
+}
 
 const DEFAULT_FREE_MODELS = [
   // Wire ids from https://opencode.ai/inference/openai/v1/models
@@ -57,28 +107,46 @@ const DEFAULT_FREE_MODELS = [
 
 /* ------------------------------------------------------------ proxy transport */
 
-function connectThroughProxy(proxyHost, proxyPort, host, port, timeoutMs) {
+function connectThroughProxy(proxyHost, proxyPort, host, port, timeoutMs, opts = {}) {
   return new Promise((resolve, reject) => {
+    const signal = opts.signal;
     let done = false;
+    let sock = null;
+    let tlsSock = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const destroyAll = () => {
+      try {
+        tlsSock?.destroy();
+      } catch {}
+      try {
+        sock?.destroy();
+      } catch {}
+    };
     const finish = (err, value) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      cleanup();
       if (err) {
-        try {
-          sock.destroy();
-        } catch {}
+        destroyAll();
         reject(err);
         return;
       }
       resolve(value);
     };
-    const sock = net.connect({ host: proxyHost, port: proxyPort });
-    const timer = setTimeout(() => finish(new Error("route connect timeout")), timeoutMs);
+    const onAbort = () => finish(abortError());
+    if (signal?.aborted) return finish(abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => finish(new Error("route connect timeout")), Math.max(1, timeoutMs));
+    sock = net.connect({ host: proxyHost, port: proxyPort });
     let head = Buffer.alloc(0);
     const onError = (e) => finish(e);
     sock.on("error", onError);
     sock.on("connect", () => {
+      if (done) return;
       sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
     });
     const onData = (chunk) => {
@@ -96,12 +164,19 @@ function connectThroughProxy(proxyHost, proxyPort, host, port, timeoutMs) {
         return;
       }
       const rest = head.subarray(idx + 4);
-      if (port === 443) {
-        const secure = tls.connect({ socket: sock, servername: host });
-        secure.on("error", (e) => finish(e));
-        secure.once("secureConnect", () => {
-          if (rest.length) secure.unshift(rest);
-          finish(null, secure);
+      const secure = opts.secure ?? port === 443;
+      if (secure) {
+        tlsSock = tls.connect({
+          socket: sock,
+          servername: net.isIP(host) ? undefined : host,
+        });
+        tlsSock.on("error", (e) => finish(e));
+        tlsSock.once("close", () => {
+          if (!done) finish(new Error("route tunnel closed during TLS handshake"));
+        });
+        tlsSock.once("secureConnect", () => {
+          if (rest.length) tlsSock.unshift(rest);
+          finish(null, tlsSock);
         });
       } else {
         if (rest.length) sock.unshift(rest);
@@ -126,8 +201,9 @@ function chunkedDecoder() {
             if (idx === -1) break;
             const line = buf.subarray(0, idx).toString("latin1").split(";")[0].trim();
             buf = buf.subarray(idx + 2);
+            if (!line) throw new Error("bad chunk size");
             const size = parseInt(line, 16);
-            if (!Number.isFinite(size)) throw new Error("bad chunk size");
+            if (!Number.isFinite(size) || size < 0) throw new Error("bad chunk size");
             if (size === 0) {
               state = "trailers";
               continue;
@@ -144,6 +220,7 @@ function chunkedDecoder() {
             else break;
           } else if (state === "dataCRLF") {
             if (buf.length < 2) break;
+            if (buf[0] !== 0x0d || buf[1] !== 0x0a) throw new Error("bad chunk terminator");
             buf = buf.subarray(2);
             state = "size";
           } else if (state === "trailers") {
@@ -167,6 +244,12 @@ function chunkedDecoder() {
         cb(e);
       }
     },
+    flush(cb) {
+      if (state === "done") return cb();
+      // A truncated chunked body must surface as an error instead of ending as a short success.
+      if (state === "size" && buf.length === 0) return cb(new Error("truncated chunked body"));
+      cb(new Error("truncated chunked body"));
+    },
   });
 }
 
@@ -181,6 +264,7 @@ function lengthLimiter(length) {
       cb();
     },
     flush(cb) {
+      if (left > 0) return cb(new Error("truncated upstream response"));
       cb();
     },
   });
@@ -190,8 +274,9 @@ function lengthLimiter(length) {
  * Send one HTTP request to targetUrl through the local route proxy (CONNECT tunnel).
  * Resolves with the status line, lower-cased headers and a decoded body stream.
  */
-function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, timeoutMs = 45_000 }) {
+function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, timeoutMs = 45_000, signal }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
     const url = new URL(targetUrl);
     const host = url.hostname;
     const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
@@ -208,30 +293,56 @@ function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, 
     else if (method !== "GET" && method !== "HEAD") reqHeaders["content-length"] = "0";
 
     let settled = false;
+    let sock = null;
+    let outStream = null;
+    const connectAbort = new AbortController();
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const destroySocket = (e) => {
+      try {
+        if (outStream && outStream !== sock) outStream.destroy(e);
+      } catch {}
+      try {
+        sock?.destroy(e);
+      } catch {}
+    };
     const fail = (e) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
+      try {
+        connectAbort.abort(e);
+      } catch {}
+      destroySocket();
       reject(e);
     };
-    let sock;
+    const onAbort = () => {
+      const e = abortError();
+      if (!settled) return fail(e);
+      destroySocket(e);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
-      try {
-        sock?.destroy();
-      } catch {}
       fail(new Error("upstream request timeout"));
     }, timeoutMs);
 
-    connectThroughProxy(proxyHost, proxyPort, host, port, Number(process.env.ZENDU_API_CONNECT_TIMEOUT_MS || 600_000))
+    connectThroughProxy(proxyHost, proxyPort, host, port, Number(process.env.ZENDU_API_CONNECT_TIMEOUT_MS || 600_000), {
+      secure: url.protocol === "https:",
+      signal: connectAbort.signal,
+    })
       .then((socket) => {
-        sock = socket;
         if (settled) {
           try {
-            sock.destroy();
+            socket.destroy();
           } catch {}
           return;
         }
-        sock.on("error", fail);
+        sock = socket;
+        sock.on("error", (e) => {
+          if (!settled) fail(e);
+        });
         const path = url.pathname + url.search;
         let raw = `${method} ${path} HTTP/1.1\r\n`;
         for (const [k, v] of Object.entries(reqHeaders)) raw += `${k}: ${v}\r\n`;
@@ -251,7 +362,7 @@ function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, 
             return;
           }
           sock.removeListener("data", onData);
-          sock.removeListener("error", fail);
+          sock.removeListener("error", failListener);
           if (settled) return;
           settled = true;
           clearTimeout(timer);
@@ -268,25 +379,47 @@ function proxyRequest({ targetUrl, method, headers, body, proxyHost, proxyPort, 
           }
           const rest = head.subarray(idx + 4);
           const source = sock;
+          if (rest.length) source.unshift(rest);
           let stream = source;
           const te = (respHeaders["transfer-encoding"] || "").toLowerCase();
           if (te.includes("chunked")) stream = source.pipe(chunkedDecoder());
           else if (respHeaders["content-length"] !== undefined && Number.isFinite(Number(respHeaders["content-length"]))) {
             stream = source.pipe(lengthLimiter(Number(respHeaders["content-length"])));
           }
-          // End the source when the client destroys the stream, so a cancelled call frees the socket.
+          outStream = stream;
+          let streamClosed = false;
+          // Body idle timeout so a stalled upstream cannot hold a request or socket forever.
+          try {
+            source.setTimeout(timeoutMs, () => source.destroy(new Error("upstream response timeout")));
+          } catch {}
+          source.on("error", (e) => {
+            if (stream !== source && !stream.destroyed) stream.destroy(e);
+            else if (stream === source && !stream.destroyed) stream.destroy(e);
+          });
+          source.on("close", () => {
+            if (!source.readableEnded && !stream.destroyed && !streamClosed) {
+              stream.destroy(new Error("upstream connection closed early"));
+            }
+          });
           stream.on("close", () => {
+            streamClosed = true;
+            signal?.removeEventListener("abort", onAbort);
             try {
               source.destroy();
             } catch {}
           });
-          source.on("error", () => {});
-          if (rest.length) source.unshift(rest);
           resolve({ status, headers: respHeaders, stream });
         };
+        const failListener = (e) => {
+          if (!settled) fail(e);
+        };
+        sock.on("error", failListener);
         sock.on("data", onData);
+        sock.on("close", () => {
+          if (!settled) fail(new Error("upstream closed before response"));
+        });
       })
-      .catch(fail);
+      .catch((e) => fail(e));
   });
 }
 
@@ -348,56 +481,107 @@ class RouteControl {
     this.controlPort = controlPort;
     this.log = log;
     this.rotating = null;
+    this.rotateAbort = null;
+    this.rotateWaiters = 0;
   }
 
-  control(method, path, timeoutMs = 5_000, payload = null) {
+  /** Follow whichever ports the router reports (it can fall back to ephemeral ports). */
+  applyStatus(st) {
+    if (!st || typeof st !== "object") return st;
+    const pp = Number(st.proxyPort);
+    if (Number.isFinite(pp) && pp > 0) this.proxyPort = pp;
+    const cp = Number(st.controlPort);
+    if (Number.isFinite(cp) && cp > 0) this.controlPort = cp;
+    return st;
+  }
+
+  control(method, path, timeoutMs = 5_000, payload = null, signal) {
     const raw = method === "POST" ? JSON.stringify(payload ?? {}) : null;
     return new Promise((resolve, reject) => {
-      const req = http.request(
-        {
-          host: this.controlHost,
-          port: this.controlPort,
-          path,
-          method,
-          headers: raw
-            ? { "content-type": "application/json", "content-length": Buffer.byteLength(raw) }
-            : {},
-          timeout: timeoutMs,
-        },
-        (res) => {
-          let out = "";
-          res.setEncoding("utf8");
-          res.on("data", (d) => (out += d));
-          res.on("end", () => {
-            let body = out;
-            try {
-              body = JSON.parse(out);
-            } catch {}
-            if (res.statusCode >= 200 && res.statusCode < 300) resolve({ status: res.statusCode, body });
-            else reject(new Error(`route control ${path} returned ${res.statusCode}`));
-          });
-        },
-      );
-      req.on("timeout", () => req.destroy(new Error("route control timeout")));
-      req.on("error", reject);
-      if (raw) req.write(raw);
-      req.end();
+      if (signal?.aborted) return reject(abortError());
+      let settled = false;
+      let req = null;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(value);
+      };
+      const onAbort = () => {
+        const e = abortError();
+        try {
+          req?.destroy(e);
+        } catch {}
+        finish(e);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        const e = new Error("route control timeout");
+        try {
+          req?.destroy(e);
+        } catch {}
+        finish(e);
+      }, Math.max(1, timeoutMs));
+      try {
+        req = http.request(
+          {
+            host: this.controlHost,
+            port: this.controlPort,
+            path,
+            method,
+            headers: raw
+              ? { "content-type": "application/json", "content-length": Buffer.byteLength(raw) }
+              : {},
+          },
+          (res) => {
+            let out = "";
+            res.setEncoding("utf8");
+            res.on("data", (d) => (out += d));
+            res.on("error", (e) => finish(e));
+            res.on("end", () => {
+              let body = out;
+              try {
+                body = JSON.parse(out);
+              } catch {}
+              if (res.statusCode >= 200 && res.statusCode < 300) return finish(null, { status: res.statusCode, body });
+              const detail =
+                (body && typeof body === "object" && (body.error || body.message)) || String(out || "").slice(0, 200);
+              const e = new Error(`route control ${path} returned HTTP ${res.statusCode}${detail ? `: ${detail}` : ""}`);
+              e.statusCode = res.statusCode;
+              e.body = body;
+              finish(e);
+            });
+          },
+        );
+        req.on("error", (e) => finish(e));
+        if (raw) req.write(raw);
+        req.end();
+      } catch (e) {
+        finish(e);
+      }
     });
   }
 
-  async status() {
+  async status(signal) {
     try {
-      return (await this.control("GET", "/status", 2_000)).body;
-    } catch {
+      const res = await this.control("GET", "/status", 2_000, null, signal);
+      const st = this.applyStatus(res.body);
+      return st && typeof st === "object" ? st : null;
+    } catch (e) {
+      if (isAbort(e)) throw e;
       return null;
     }
   }
 
-  async ensure() {
-    const st = await this.status();
-    // The daemon is enough: its front proxy queues connections while a clean exit is being
-    // prepared, so requests do not need to wait for ready here.
+  async ensure(signal) {
+    const st = await this.status(signal);
     if (st) return st;
+    if (signal?.aborted) throw abortError();
     await new Promise((resolve) => {
       let child;
       try {
@@ -412,24 +596,27 @@ class RouteControl {
       resolve();
     });
     for (let i = 0; i < 160; i++) {
-      await sleep(1_000);
-      const next = await this.status();
+      const ok = await sleepAbortable(1_000, signal);
+      if (!ok || signal?.aborted) throw abortError();
+      const next = await this.status(signal);
       if (next) return next;
     }
     throw new Error("route router did not come up");
   }
 
-  async waitForRotation() {
-    if (this.rotating) {
-      try {
-        await this.rotating;
-      } catch {}
+  async waitForRotation(signal) {
+    if (!this.rotating) return;
+    try {
+      await raceAbort(this.rotating, signal);
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      // A failed rotation is handled by the normal retry path; waiters only need it finished.
     }
   }
 
   /** Current rotation counter, so a request only rotates the route it actually failed on. */
-  async generation() {
-    const st = await this.status();
+  async generation(signal) {
+    const st = await this.status(signal);
     return st && st.rotations !== undefined ? st.rotations : null;
   }
 
@@ -446,50 +633,143 @@ class RouteControl {
     } catch {}
   }
 
-  rotate(sinceGeneration = null, opts = {}) {
-    if (this.rotating) return this.rotating;
-    this.rotating = (async () => {
+  async _rotateRun(sinceGeneration, opts, controlSignal) {
+    const timeoutMs = Math.max(5_000, Number(opts.timeoutMs || process.env.ZENDU_API_ROTATE_TIMEOUT_MS || 660_000));
+    const path = `/rotate?timeoutMs=${Math.round(timeoutMs)}`;
+    const isUnavailable = (e) =>
+      e?.statusCode === 500 || /router returned HTTP 500|no clean exit|rotation unavailable/i.test(e?.message || "");
+
+    const rotateOnce = async () => {
+      const res = await this.control("POST", path, timeoutMs + 15_000, null, controlSignal);
+      this.log(`route rotated -> ${res.body?.ip || "?"} (queue ${res.body?.queue ?? "?"})`);
+      return res.body;
+    };
+
+    try {
+      await this.ensure(controlSignal);
+      // Another caller (engine or parallel API request) already swapped the exit after this
+      // request was sent: just retry on the fresh active route instead of burning another exit.
+      if (sinceGeneration !== null) {
+        const st = await this.status(controlSignal);
+        if (st && st.rotations !== undefined && st.rotations !== sinceGeneration) {
+          this.log(`route already rotated (${sinceGeneration} -> ${st.rotations}); reusing ${st.ip || "?"}`);
+          return { ok: true, ip: st.ip, alreadyRotated: true };
+        }
+      }
+      return await rotateOnce();
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      if (isUnavailable(e)) {
+        // A 500 from a live router means it could not produce a clean exit in time; hand that back
+        // so the caller can wait for quota instead of spawning a second long rotation.
+        this.log(`route rotation unavailable: ${e.message}`);
+        throw e;
+      }
+      // The router may have been restarted between requests: ensure it, then retry once.
+      this.log(`route control rotate failed (${e.message}); ensuring router and retrying`);
       try {
-        await this.ensure();
-        // Another caller (engine or parallel API request) already swapped the exit after this
-        // request was sent: just retry on the fresh active route instead of burning another exit.
+        await this.ensure(controlSignal);
         if (sinceGeneration !== null) {
-          const st = await this.status();
+          const st = await this.status(controlSignal);
           if (st && st.rotations !== undefined && st.rotations !== sinceGeneration) {
-            this.log(`route already rotated (${sinceGeneration} -> ${st.rotations}); reusing ${st.ip || "?"}`);
             return { ok: true, ip: st.ip, alreadyRotated: true };
           }
         }
-        const timeoutMs = Math.max(5_000, Number(opts.timeoutMs || process.env.ZENDU_API_ROTATE_TIMEOUT_MS || 660_000));
-        const path = `/rotate?timeoutMs=${Math.round(timeoutMs)}`;
-        const res = await this.control("POST", path, timeoutMs + 15_000);
-        this.log(`route rotated -> ${res.body?.ip || "?"} (queue ${res.body?.queue ?? "?"})`);
-        return res.body;
-      } catch (e) {
-        // A 500 from a live router means it could not produce a clean exit in time; hand that back
-        // so the caller can wait for quota instead of spawning a second long rotation.
-        if (/router returned HTTP 500|no clean exit/i.test(e.message)) {
-          this.log(`route rotation unavailable: ${e.message}`);
-          throw e;
+        return await rotateOnce();
+      } catch (e2) {
+        if (isAbort(e2)) throw e2;
+        if (isUnavailable(e2)) {
+          this.log(`route rotation unavailable: ${e2.message}`);
+          throw e2;
         }
-        // The router may have been restarted between requests: try once more through the helper CLI.
-        this.log(`route control rotate failed (${e.message}); falling back to helper`);
+        this.log(`route control retry failed (${e2.message}); falling back to helper`);
+        const helperTimeout = Math.min(timeoutMs + 15_000, 120_000);
         await new Promise((resolve, reject) => {
-          const child = spawnHelper(["route", "--quiet"], {
-            stdio: "ignore",
-            env: process.env,
-            windowsHide: true,
-          });
-          child.on("error", reject);
-          child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`route helper exited ${code}`))));
+          let child;
+          let done = false;
+          const finish = (err) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          };
+          const timer = setTimeout(() => {
+            try {
+              child?.kill("SIGKILL");
+            } catch {}
+            finish(new Error("route helper timed out"));
+          }, helperTimeout);
+          try {
+            child = spawnHelper(["route", "--quiet"], {
+              stdio: "ignore",
+              env: process.env,
+              windowsHide: true,
+            });
+          } catch (err) {
+            return finish(err);
+          }
+          child.on("error", (err) => finish(err));
+          child.on("close", (code) => finish(code === 0 ? null : new Error(`route helper exited ${code}`)));
         });
-        await this.ensure();
+        await this.ensure(controlSignal);
         return { ok: true };
-      } finally {
-        this.rotating = null;
       }
-    })();
-    return this.rotating;
+    }
+  }
+
+  rotate(sinceGeneration = null, opts = {}) {
+    const signal = opts.signal;
+    if (signal?.aborted) return Promise.reject(abortError());
+    if (!this.rotating) {
+      this.rotateWaiters = 0;
+      this.rotateAbort = new AbortController();
+      const run = this._rotateRun(sinceGeneration, opts, this.rotateAbort.signal);
+      this.rotating = run.finally(() => {
+        this.rotating = null;
+        this.rotateAbort = null;
+        this.rotateWaiters = 0;
+      });
+      this.rotating.catch(() => {});
+    }
+    this.rotateWaiters++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.rotateWaiters = Math.max(0, this.rotateWaiters - 1);
+      if (this.rotateWaiters === 0 && this.rotateAbort && !this.rotateAbort.signal.aborted) {
+        this.rotateAbort.abort(abortError());
+      }
+    };
+    const waiting = this.rotating;
+    if (!signal) return waiting.finally(() => release());
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        release();
+        reject(abortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      waiting.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          release();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          release();
+          reject(err);
+        },
+      );
+    });
   }
 }
 
@@ -522,7 +802,9 @@ function anthropicToOpenAI(body, defaultModel) {
     const sys = textFromBlocks(body.system);
     if (sys) out.push({ role: "system", content: sys });
   }
-  for (const msg of body.messages || []) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
     const role = msg.role === "assistant" ? "assistant" : "user";
     const content = msg.content;
     if (typeof content === "string") {
@@ -534,7 +816,7 @@ function anthropicToOpenAI(body, defaultModel) {
       const textParts = [];
       const toolCalls = [];
       for (const block of content) {
-        if (!block) continue;
+        if (!block || typeof block !== "object") continue;
         if (block.type === "text" && typeof block.text === "string") textParts.push(block.text);
         else if (block.type === "tool_use") {
           toolCalls.push({
@@ -555,7 +837,7 @@ function anthropicToOpenAI(body, defaultModel) {
     // User message: tool results become role=tool messages; text/image blocks become a user message.
     const userParts = [];
     for (const block of content) {
-      if (!block) continue;
+      if (!block || typeof block !== "object") continue;
       if (block.type === "text" && typeof block.text === "string") {
         userParts.push({ type: "text", text: block.text });
       } else if (block.type === "image") {
@@ -597,19 +879,23 @@ function anthropicToOpenAI(body, defaultModel) {
   if (body.max_tokens != null) payload.max_tokens = body.max_tokens;
   if (body.temperature != null) payload.temperature = body.temperature;
   if (body.top_p != null) payload.top_p = body.top_p;
-  if (body.stop_sequences && body.stop_sequences.length) payload.stop = body.stop_sequences;
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) payload.stop = body.stop_sequences;
   if (Array.isArray(body.tools) && body.tools.length) {
-    payload.tools = body.tools.map((tool) => {
-      if (tool.type === "function" && tool.function) return tool;
-      return {
-        type: "function",
-        function: {
-          name: tool.name,
-          description: tool.description || "",
-          parameters: tool.input_schema || { type: "object", properties: {} },
-        },
-      };
-    });
+    payload.tools = body.tools
+      .filter((tool) => tool && typeof tool === "object")
+      .map((tool) => {
+        if (tool.type === "function" && tool.function) return tool;
+        return {
+          type: "function",
+          function: {
+            name: tool.name || "",
+            description: tool.description || "",
+            parameters: tool.input_schema || { type: "object", properties: {} },
+          },
+        };
+      })
+      .filter((tool) => tool.function && tool.function.name);
+    if (!payload.tools.length) delete payload.tools;
   }
   if (body.tool_choice) {
     const tc = body.tool_choice;
@@ -622,9 +908,9 @@ function anthropicToOpenAI(body, defaultModel) {
 }
 
 function mapStopReason(finish) {
-  if (finish === "tool_calls" || finish === "function_call") return "tool_use";
-  if (finish === "length") return "max_tokens";
-  if (finish === "stop") return "end_turn";
+  if (finish === "tool_calls" || finish === "function_call" || finish === "tool_use") return "tool_use";
+  if (finish === "length" || finish === "max_tokens") return "max_tokens";
+  if (finish === "stop" || finish === "end_turn") return "end_turn";
   return finish ? "end_turn" : null;
 }
 
@@ -741,14 +1027,9 @@ Environment:
   try {
     const st = await route.ensure();
     // The router may bind a different port when the configured one was busy; follow it.
-    if (st?.proxyPort) {
-      proxyPort = st.proxyPort;
-      route.proxyPort = proxyPort;
-    }
-    if (st?.controlPort) {
-      controlPort = st.controlPort;
-      route.controlPort = controlPort;
-    }
+    route.applyStatus(st);
+    proxyPort = route.proxyPort;
+    controlPort = route.controlPort;
   } catch (e) {
     console.error(`warning: local route router is not ready (${e.message}); requests will retry`);
   }
@@ -758,18 +1039,22 @@ Environment:
 
   const authOK = (req) => {
     if (!opts.apiKey) return true;
-    const auth = String(req.headers.authorization || "");
-    const xkey = String(req.headers["x-api-key"] || req.headers["api-key"] || "");
-    return auth === `Bearer ${opts.apiKey}` || xkey === opts.apiKey;
+    const auth = String(req.headers.authorization || "").trim();
+    const xkey = String(req.headers["x-api-key"] || req.headers["api-key"] || "").trim();
+    const m = /^Bearer\s+(.+)$/i.exec(auth);
+    const token = m ? m[1].trim() : "";
+    return token === opts.apiKey || xkey === opts.apiKey;
   };
 
   const cors = (req, res) => {
     res.setHeader("access-control-allow-origin", req.headers.origin || "*");
     res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
-    res.setHeader("access-control-allow-headers", "*");
+    res.setHeader("access-control-allow-headers", req.headers["access-control-request-headers"] || "*");
+    res.setHeader("access-control-max-age", "600");
   };
 
   const sendJson = (res, status, value, extraHeaders = {}) => {
+    if (res.headersSent || res.writableEnded) return;
     const data = JSON.stringify(value);
     res.writeHead(status, {
       "content-type": "application/json",
@@ -779,8 +1064,8 @@ Environment:
     res.end(data);
   };
 
-  const openaiError = (res, status, message, type = "api_error", code = null, extra = {}) =>
-    sendJson(res, status, { error: { message, type, param: null, code } }, extra);
+  const openaiError = (res, status, message, type = "api_error", code = null, extra = {}, param = null) =>
+    sendJson(res, status, { error: { message, type, param, code } }, extra);
   const anthropicError = (res, status, message, type = "api_error", extra = {}) =>
     sendJson(res, status, { type: "error", error: { type, message } }, extra);
 
@@ -788,40 +1073,124 @@ Environment:
     new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
+      let done = false;
+      const finish = (err, value) => {
+        if (done) return;
+        done = true;
+        if (err) reject(err);
+        else resolve(value);
+      };
       req.on("data", (c) => {
+        if (done) return;
         size += c.length;
         if (size > limit) {
-          reject(new Error("request body too large"));
-          req.destroy();
+          const e = new Error("request body too large");
+          e.statusCode = 413;
+          finish(e);
+          try {
+            req.destroy();
+          } catch {}
           return;
         }
         chunks.push(c);
       });
-      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      req.on("error", reject);
+      req.on("end", () => finish(null, Buffer.concat(chunks).toString("utf8")));
+      req.on("aborted", () => {
+        const e = new Error("client disconnected");
+        e.code = "ABORT_ERR";
+        finish(e);
+      });
+      req.on("close", () => {
+        if (!req.complete) {
+          const e = new Error("client disconnected");
+          e.code = "ABORT_ERR";
+          finish(e);
+        }
+      });
+      req.on("error", (e) => finish(e));
     });
 
-  /** Hold the request until the quota window elapses (or the router reports a clean exit). */
-  async function waitForQuota({ signal, retryAfter, maxS }) {
+  /** Normalise standby signals across router versions; unknown fields are not "available". */
+  const standbyState = (st) => {
+    if (!st || typeof st !== "object") return { known: false, available: false, sig: "" };
+    const queue = Array.isArray(st.queue) ? st.queue : null;
+    const queueSizeRaw = Number(st.queueSize);
+    const queueSize = Number.isFinite(queueSizeRaw) ? queueSizeRaw : queue ? queue.length : null;
+    let known = false;
+    let available = false;
+    const clean = [st.cleanStandby, st.cleanQueue, st.cleanQueueSize, st.cleanStandbyCount, st.standbyClean].find(
+      (v) => v !== undefined && v !== null,
+    );
+    if (typeof clean === "boolean") {
+      known = true;
+      available = clean;
+    } else if (typeof clean === "number") {
+      known = true;
+      available = clean > 0;
+    } else if (Array.isArray(clean)) {
+      known = true;
+      available = clean.length > 0;
+    } else if (typeof st.standby === "boolean") {
+      known = true;
+      available = st.standby && (queueSize === null || queueSize > 0);
+    } else if (queueSize !== null) {
+      known = true;
+      available = queueSize > 0;
+    }
+    const sig = JSON.stringify({
+      queue: queue
+        ? queue
+            .map((n) => `${n?.ip ?? n?.port ?? n?.slot ?? ""}:${n?.verifiedAt ?? ""}`)
+            .sort()
+        : null,
+      standbyIp: st.standbyIp ?? null,
+      queueSize,
+      available,
+    });
+    return { known, available, sig };
+  };
+
+  /**
+   * Hold the request until quota is confirmed alive, a clean standby appears/changes, the quota
+   * window elapses, or the client disconnects. Unknown/legacy status fields never count as alive.
+   */
+  async function waitForQuota({ signal, retryAfter, maxS, standbyBaseline = "", ignoreStandby = false }) {
     const start = Date.now();
     const fallbackS = Math.min(Math.max(Number(retryAfter || 5), 1), maxS);
     let deadline = start + fallbackS * 1000 + 1_000;
     const hardDeadline = start + maxS * 1000 + 300_000;
+    const pollMs = Math.max(100, Number(process.env.ZENDU_API_POLL_MS || 500));
     log(`upstream quota dry (retry-after ${retryAfter || "?"}s); holding request until ${new Date(deadline).toISOString()}`);
     for (;;) {
-      if (signal?.aborted) return false;
-      const st = await route.status();
+      if (signal?.aborted) return null;
+      let st = null;
+      try {
+        st = await route.status(signal);
+      } catch (e) {
+        if (isAbort(e) || signal?.aborted) return null;
+      }
+      if (signal?.aborted) return null;
       const q = st?.quota;
       const now = Date.now();
-      if (q?.alive === true) return true;
-      if (q?.alive === false && q.until > now) {
-        // Fresh router-reported retry window; extend the wait if it moved beyond ours, bounded.
-        if (q.until + 1_000 > deadline && q.until <= hardDeadline) deadline = q.until + 1_000;
+      if (q?.alive === true) {
+        log("router reports quota alive; retrying on active route");
+        return { reason: "alive" };
       }
-      if (q?.alive !== false && Number(st?.queue?.length || 0) > 0) return true;
-      if (now >= deadline) return true;
-      const ok = await sleepAbortable(Math.min(deadline - now, 10_000), signal);
-      if (!ok) return false;
+      if (!ignoreStandby) {
+        const standby = standbyState(st);
+        if (standby.available && standby.sig !== (standbyBaseline || "")) {
+          log("clean standby available; waking held request");
+          return { reason: "standby" };
+        }
+      }
+      if (q?.alive === false && Number(q.until) > now) {
+        // Fresh router-reported retry window; extend the wait if it moved beyond ours, bounded.
+        const until = Number(q.until);
+        if (until + 1_000 > deadline && until <= hardDeadline) deadline = until + 1_000;
+      }
+      if (now >= deadline) return { reason: "deadline" };
+      const ok = await sleepAbortable(Math.min(Math.max(50, deadline - now), pollMs), signal);
+      if (!ok) return null;
     }
   }
 
@@ -836,18 +1205,55 @@ Environment:
       "x-opencode-session": randomID("ses_"),
     };
     let rotations = 0;
+    let longDryRotations = 0;
     let soft = 0;
-    let dryStreak = 0;
     const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 1000));
+    const MAX_DRY_ROTATIONS = Math.max(1, Number(process.env.ZENDU_API_DRY_ROTATIONS || 3));
     const DRY_WAIT = process.env.ZENDU_API_DRY_WAIT !== "0";
     const DRY_WAIT_MAX_S = Math.max(60, Number(process.env.ZENDU_API_DRY_WAIT_MAX_S || 7200));
     const ROTATE_SHORT_MS = Math.max(5_000, Number(process.env.ZENDU_API_ROTATE_SHORT_MS || 30_000));
+
+    const holdUntilReady = async ({ retryAfter, standbyBaseline = "", ignoreStandby = false }) => {
+      if (!DRY_WAIT) return { aborted: false, ok: false };
+      const woke = await waitForQuota({
+        signal,
+        retryAfter,
+        maxS: DRY_WAIT_MAX_S,
+        standbyBaseline,
+        ignoreStandby,
+      });
+      if (!woke || signal?.aborted) return { aborted: true, ok: false };
+      if (woke.reason === "alive") {
+        longDryRotations = 0;
+        return { aborted: false, ok: true };
+      }
+      longDryRotations = 0;
+      log("quota window elapsed; rotating to a freshly verified exit and retrying");
+      try {
+        await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS, signal });
+      } catch (e) {
+        if (isAbort(e) || signal?.aborted) return { aborted: true, ok: false };
+        log(`rotation after quota wake is still waiting: ${e.message}; retrying on active exit`);
+      }
+      return { aborted: false, ok: true };
+    };
+
     for (;;) {
       if (signal?.aborted) return { aborted: true };
       // Any request that arrives while another rotation is in flight waits here, so it always
       // leaves on the fresh route instead of racing the spent one.
-      await route.waitForRotation();
-      const generation = await route.generation();
+      try {
+        await route.waitForRotation(signal);
+      } catch (e) {
+        if (isAbort(e) || signal?.aborted) return { aborted: true };
+      }
+      let generation = null;
+      try {
+        generation = await route.generation(signal);
+      } catch (e) {
+        if (isAbort(e) || signal?.aborted) return { aborted: true };
+      }
+      if (signal?.aborted) return { aborted: true };
       let res;
       try {
         res = await proxyRequest({
@@ -855,12 +1261,13 @@ Environment:
           method: "POST",
           headers,
           body,
-          proxyHost,
-          proxyPort,
+          proxyHost: route.proxyHost,
+          proxyPort: route.proxyPort,
           timeoutMs: Number(process.env.ZENDU_API_UPSTREAM_TIMEOUT_MS || 120_000),
+          signal,
         });
       } catch (e) {
-        if (signal?.aborted) return { aborted: true };
+        if (signal?.aborted || isAbort(e)) return { aborted: true };
         if (soft < 4) {
           soft++;
           const ok = await sleepAbortable(800 * soft, signal);
@@ -874,11 +1281,17 @@ Environment:
         return res;
       }
       let text = "";
+      const onReadAbort = () => res.stream.destroy(abortError());
+      signal?.addEventListener("abort", onReadAbort, { once: true });
       try {
         text = await readStream(res.stream, 2 * 1024 * 1024);
-      } catch {}
+      } catch {
+      } finally {
+        signal?.removeEventListener("abort", onReadAbort);
+      }
+      if (signal?.aborted) return { aborted: true };
       if (isQuota(res.status, text)) {
-        const retryAfter = Number(res.headers["retry-after"] || 0);
+        const retryAfter = parseRetryAfter(res.headers["retry-after"]);
         const message = (() => {
           try {
             const p = JSON.parse(text);
@@ -888,56 +1301,77 @@ Environment:
           }
         })();
         await route.reportQuota({ alive: false, status: res.status, retryAfter, model: payload.model, message });
-        const st = await route.status();
-        const standby = Number(st?.queue?.length || 0) > 0;
-        const routerDry = st?.quota?.alive === false;
-        if (DRY_WAIT) {
-          // Long retry windows or a dry pool: do not burn identities. Wait the window out and keep
-          // the same request open; the client never sees a quota error.
-          if (!standby || retryAfter >= 60) dryStreak++;
-          else if (retryAfter > 0) dryStreak = Math.max(0, dryStreak - 1);
-          const poolDry = retryAfter >= 60 || (routerDry && !standby) || dryStreak >= 2;
-          if (poolDry && (!standby || retryAfter >= 60)) {
-            const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
-            if (!ok) return { aborted: true };
-            dryStreak = 0;
-            log("quota window elapsed; rotating to a freshly verified exit and retrying");
+        let st = null;
+        try {
+          st = await route.status(signal);
+        } catch (e) {
+          if (isAbort(e) || signal?.aborted) return { aborted: true };
+        }
+        if (signal?.aborted) return { aborted: true };
+        const standby = standbyState(st);
+        const hasStandby = standby.available;
+        const longWindow = retryAfter >= 60;
+
+        if (!DRY_WAIT) {
+          if (rotations < MAX_ROTATIONS) {
+            rotations++;
+            log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
             try {
-              await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
+              await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
             } catch (e) {
-              log(`rotation after quota window is still waiting: ${e.message}; retrying on active exit`);
+              if (isAbort(e) || signal?.aborted) return { aborted: true };
+              return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
             }
             continue;
           }
+          return { error: { status: res.status, message: message || `upstream quota limit (HTTP ${res.status})` } };
         }
+
+        // A confirmed clean standby should be used immediately, even when the retry window is
+        // huge. Long-window failures are capped per request so a stale/legacy queue cannot be
+        // burned in a tight rotation loop.
+        const canRotate = rotations < MAX_ROTATIONS && (!longWindow || longDryRotations < MAX_DRY_ROTATIONS);
+        if (hasStandby && canRotate) {
+          rotations++;
+          if (longWindow) longDryRotations++;
+          log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating to clean standby and retrying (${rotations}/${MAX_ROTATIONS})`);
+          try {
+            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
+          } catch (e) {
+            if (isAbort(e) || signal?.aborted) return { aborted: true };
+            log(`no clean exit ready (${e.message})`);
+            const held = await holdUntilReady({
+              retryAfter,
+              standbyBaseline: standby.sig,
+              ignoreStandby: longDryRotations >= MAX_DRY_ROTATIONS,
+            });
+            if (held.aborted) return { aborted: true };
+            if (!held.ok) return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
+          }
+          continue;
+        }
+
+        if (!hasStandby || longWindow) {
+          // No standby, or the per-request long-window rotation budget is spent: hold until
+          // quota is confirmed alive, a standby changes/arrives, or the window elapses.
+          const held = await holdUntilReady({
+            retryAfter,
+            standbyBaseline: longWindow && hasStandby ? standby.sig : "",
+            ignoreStandby: longWindow && hasStandby && longDryRotations >= MAX_DRY_ROTATIONS,
+          });
+          if (held.aborted) return { aborted: true };
+          if (held.ok) continue;
+        }
+
         if (rotations < MAX_ROTATIONS) {
           rotations++;
           log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
           try {
-            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS });
+            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
           } catch (e) {
-            log(`no clean exit ready (${e.message})`);
-            if (DRY_WAIT) {
-              const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
-              if (!ok) return { aborted: true };
-              dryStreak = 0;
-              try {
-                await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
-              } catch {}
-              continue;
-            }
+            if (isAbort(e) || signal?.aborted) return { aborted: true };
             return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
           }
-          continue;
-        }
-        if (DRY_WAIT && retryAfter > 0) {
-          const ok = await waitForQuota({ signal, retryAfter, maxS: DRY_WAIT_MAX_S });
-          if (!ok) return { aborted: true };
-          rotations = 0;
-          dryStreak = 0;
-          try {
-            await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS });
-          } catch {}
           continue;
         }
         return { error: { status: res.status, message: message || `upstream quota limit (HTTP ${res.status})` } };
@@ -962,13 +1396,18 @@ Environment:
     const requestedModel = body.model || defaultModel;
     const payload = { ...body, model: mapModel(body.model, defaultModel) };
     if (payload.stream) payload.stream_options = { ...(payload.stream_options || {}), include_usage: true };
+    else delete payload.stream_options;
     const ac = new AbortController();
+    const abort = () => {
+      if (!ac.signal.aborted) ac.abort();
+    };
     res.once("close", () => {
-      if (!res.writableEnded) ac.abort();
+      if (!res.writableEnded) abort();
     });
+    req.once("aborted", abort);
     const result = await upstreamChat(payload, { signal: ac.signal });
     if (result.aborted || ac.signal.aborted) {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         try {
           res.end();
         } catch {}
@@ -976,7 +1415,21 @@ Environment:
       return;
     }
     if (result.error) {
-      return openaiError(res, result.error.status || 502, result.error.message, result.error.body?.error?.type || "api_error");
+      const status = result.error.status || 502;
+      const upstream = result.error.body?.error && typeof result.error.body.error === "object" ? result.error.body.error : {};
+      const type =
+        typeof upstream.type === "string" && upstream.type
+          ? upstream.type
+          : status === 401
+            ? "authentication_error"
+            : status === 400 || status === 422
+              ? "invalid_request_error"
+              : status === 429
+                ? "rate_limit_error"
+                : "api_error";
+      const code = upstream.code ?? result.error.body?.code ?? null;
+      const param = upstream.param ?? result.error.body?.param ?? null;
+      return openaiError(res, status, result.error.message, type, code, {}, param);
     }
     const up = result;
     if (!payload.stream) {
@@ -984,16 +1437,27 @@ Environment:
       try {
         text = await readStream(up.stream);
       } catch (e) {
+        if (ac.signal.aborted || res.writableEnded) return;
         return openaiError(res, 502, `upstream read failed: ${e.message}`);
       }
+      if (ac.signal.aborted || res.writableEnded) return;
       let json;
       try {
         json = JSON.parse(text);
       } catch {
         return openaiError(res, 502, "upstream returned a non-JSON response");
       }
-      if (json.model) json.model = requestedModel;
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        return openaiError(res, 502, "upstream returned an unexpected response shape");
+      }
+      json.model = requestedModel;
       return sendJson(res, 200, json);
+    }
+    if (res.writableEnded || res.destroyed) {
+      try {
+        up.stream.destroy();
+      } catch {}
+      return;
     }
     res.writeHead(200, {
       "content-type": "text/event-stream",
@@ -1014,23 +1478,27 @@ Environment:
         res.write(chunk);
       }
     } catch (e) {
-      if (!aborted) {
+      if (!aborted && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: { message: e.message, type: "api_error" } })}\n\n`);
       }
     }
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   }
 
   async function handleAnthropicMessages(req, res, body) {
     const requestedModel = body.model || defaultModel;
     const payload = anthropicToOpenAI(body, defaultModel);
     const ac = new AbortController();
+    const abort = () => {
+      if (!ac.signal.aborted) ac.abort();
+    };
     res.once("close", () => {
-      if (!res.writableEnded) ac.abort();
+      if (!res.writableEnded) abort();
     });
+    req.once("aborted", abort);
     const result = await upstreamChat(payload, { signal: ac.signal });
     if (result.aborted || ac.signal.aborted) {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         try {
           res.end();
         } catch {}
@@ -1038,15 +1506,24 @@ Environment:
       return;
     }
     if (result.error) {
+      const status = result.error.status || 502;
       const type =
-        result.error.status === 429
+        status === 429
           ? "rate_limit_error"
-          : result.error.status === 401
+          : status === 401
             ? "authentication_error"
-            : result.error.status === 400
-              ? "invalid_request_error"
-              : "api_error";
-      return anthropicError(res, result.error.status || 502, result.error.message, type);
+            : status === 403
+              ? "permission_error"
+              : status === 404
+                ? "not_found_error"
+                : status === 413
+                  ? "request_too_large"
+                  : status === 400 || status === 422
+                    ? "invalid_request_error"
+                    : status === 529
+                      ? "overloaded_error"
+                      : "api_error";
+      return anthropicError(res, status, result.error.message, type);
     }
     const up = result;
     if (!payload.stream) {
@@ -1054,15 +1531,26 @@ Environment:
       try {
         text = await readStream(up.stream);
       } catch (e) {
+        if (ac.signal.aborted || res.writableEnded) return;
         return anthropicError(res, 502, `upstream read failed: ${e.message}`, "api_error");
       }
+      if (ac.signal.aborted || res.writableEnded) return;
       let json;
       try {
         json = JSON.parse(text);
       } catch {
         return anthropicError(res, 502, "upstream returned a non-JSON response", "api_error");
       }
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        return anthropicError(res, 502, "upstream returned an unexpected response shape", "api_error");
+      }
       return sendJson(res, 200, openAIToAnthropicMessage(json, requestedModel));
+    }
+    if (res.writableEnded || res.destroyed) {
+      try {
+        up.stream.destroy();
+      } catch {}
+      return;
     }
 
     res.writeHead(200, {
@@ -1073,7 +1561,7 @@ Environment:
     });
     const msgID = randomID("msg_");
     const send = (event, data) => {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
     let inputTokens = 0;
@@ -1081,7 +1569,9 @@ Environment:
     let stopReason = null;
     let nextBlock = 0;
     let textBlock = -1;
+    let textClosed = true;
     let sawTool = false;
+    let failed = false;
     const toolBlocks = new Map(); // upstream tool index -> { blockIndex, started, id, name, pending }
     let aborted = false;
     res.on("close", () => {
@@ -1105,9 +1595,17 @@ Environment:
       },
     });
 
+    const closeText = () => {
+      if (textBlock !== -1 && !textClosed) {
+        send("content_block_stop", { type: "content_block_stop", index: textBlock });
+        textClosed = true;
+      }
+    };
+
     const startTool = (state) => {
       if (state.started) return;
       if (!state.name) return;
+      closeText();
       state.started = true;
       state.blockIndex = nextBlock++;
       send("content_block_start", {
@@ -1138,6 +1636,7 @@ Environment:
           continue;
         }
         if (chunk.error) {
+          failed = true;
           send("error", {
             type: "error",
             error: { type: "api_error", message: chunk.error.message || "upstream error" },
@@ -1153,8 +1652,9 @@ Environment:
         if (!choice) continue;
         const delta = choice.delta || {};
         if (typeof delta.content === "string" && delta.content.length) {
-          if (textBlock === -1) {
+          if (textBlock === -1 || textClosed) {
             textBlock = nextBlock++;
+            textClosed = false;
             send("content_block_start", {
               type: "content_block_start",
               index: textBlock,
@@ -1167,10 +1667,11 @@ Environment:
             delta: { type: "text_delta", text: delta.content },
           });
         }
-        if (Array.isArray(delta.tool_calls)) {
+        if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+          sawTool = true;
           for (const tc of delta.tool_calls) {
+            if (!tc) continue;
             const key = tc.index ?? 0;
-            sawTool = true;
             let state = toolBlocks.get(key);
             if (!state) {
               state = {
@@ -1203,15 +1704,21 @@ Environment:
       }
     } catch (e) {
       if (!aborted) {
+        failed = true;
         send("error", { type: "error", error: { type: "api_error", message: e.message } });
       }
     }
 
     if (aborted) return;
+    if (failed) {
+      if (!res.writableEnded && !res.destroyed) res.end();
+      return;
+    }
     // Close any tool block whose name arrived only in the final chunk.
     for (const state of toolBlocks.values()) startTool(state);
+    closeText();
     const openBlocks = [];
-    if (textBlock !== -1) openBlocks.push(textBlock);
+    if (textBlock !== -1 && !textClosed) openBlocks.push(textBlock);
     for (const state of toolBlocks.values()) if (state.started) openBlocks.push(state.blockIndex);
     openBlocks.sort((a, b) => a - b);
     for (const index of openBlocks) {
@@ -1224,7 +1731,20 @@ Environment:
       usage: { input_tokens: inputTokens, output_tokens: outputTokens },
     });
     send("message_stop", { type: "message_stop" });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }
+
+  function modelEntry(id, created, upstream) {
+    return {
+      id,
+      object: "model",
+      type: "model",
+      display_name: id,
+      created,
+      created_at: new Date(created * 1000).toISOString(),
+      owned_by: "zenducode",
+      ...(upstream ? { upstream } : {}),
+    };
   }
 
   function modelList(configured) {
@@ -1241,10 +1761,34 @@ Environment:
       const key = strip(id);
       if (seen.has(key)) continue;
       seen.add(key);
-      data.push({ id, object: "model", created, owned_by: "zenducode", upstream: key });
+      data.push(modelEntry(id, created, key));
     }
-    return { object: "list", data };
+    return {
+      object: "list",
+      data,
+      has_more: false,
+      first_id: data[0]?.id ?? null,
+      last_id: data[data.length - 1]?.id ?? null,
+    };
   }
+
+  const readJsonObject = async (req) => {
+    const raw = await readBody(req);
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch (e) {
+      const err = new Error(`invalid JSON body: ${e.message}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      const err = new Error("JSON body must be an object");
+      err.statusCode = 400;
+      throw err;
+    }
+    return body;
+  };
 
   const server = http.createServer(async (req, res) => {
     cors(req, res);
@@ -1270,16 +1814,23 @@ Environment:
       }
       if (req.method === "GET" && path.startsWith("/v1/models/")) {
         if (!authOK(req)) return openaiError(res, 401, "invalid API key", "authentication_error");
-        const id = decodeURIComponent(path.slice("/v1/models/".length));
-        return sendJson(res, 200, { id, object: "model", created: Math.floor(Date.now() / 1000), owned_by: "zenducode" });
+        let id;
+        try {
+          id = decodeURIComponent(path.slice("/v1/models/".length));
+        } catch {
+          return openaiError(res, 400, "invalid model id", "invalid_request_error");
+        }
+        return sendJson(res, 200, modelEntry(id, Math.floor(Date.now() / 1000)));
       }
       if (req.method === "POST" && (path === "/v1/chat/completions" || path === "/chat/completions")) {
         if (!authOK(req)) return openaiError(res, 401, "invalid API key", "authentication_error");
         let body;
         try {
-          body = JSON.parse(await readBody(req));
+          body = await readJsonObject(req);
         } catch (e) {
-          return openaiError(res, 400, `invalid JSON body: ${e.message}`, "invalid_request_error");
+          if (isAbort(e)) return;
+          const status = e.statusCode || 400;
+          return openaiError(res, status, status === 413 ? "request body too large" : e.message, "invalid_request_error");
         }
         return await handleOpenAIChat(req, res, body);
       }
@@ -1287,18 +1838,34 @@ Environment:
         if (!authOK(req)) return anthropicError(res, 401, "invalid API key", "authentication_error");
         let body;
         try {
-          body = JSON.parse(await readBody(req));
+          body = await readJsonObject(req);
         } catch (e) {
-          return anthropicError(res, 400, `invalid JSON body: ${e.message}`, "invalid_request_error");
+          if (isAbort(e)) return;
+          const status = e.statusCode || 400;
+          return anthropicError(
+            res,
+            status,
+            status === 413 ? "request body too large" : e.message,
+            status === 413 ? "request_too_large" : "invalid_request_error",
+          );
         }
         return await handleAnthropicMessages(req, res, body);
       }
       if (req.method === "POST" && path === "/v1/messages/count_tokens") {
         if (!authOK(req)) return anthropicError(res, 401, "invalid API key", "authentication_error");
-        let body = {};
+        let body;
         try {
-          body = JSON.parse(await readBody(req));
-        } catch {}
+          body = await readJsonObject(req);
+        } catch (e) {
+          if (isAbort(e)) return;
+          const status = e.statusCode || 400;
+          return anthropicError(
+            res,
+            status,
+            status === 413 ? "request body too large" : e.message,
+            status === 413 ? "request_too_large" : "invalid_request_error",
+          );
+        }
         const chars = JSON.stringify({
           system: body.system,
           messages: body.messages,
@@ -1313,6 +1880,14 @@ Environment:
       if (!authOK(req)) return openaiError(res, 401, "invalid API key", "authentication_error");
       return openaiError(res, 404, `unknown endpoint: ${path}`, "not_found_error");
     } catch (e) {
+      if (isAbort(e) || e?.code === "ABORT_ERR") {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {}
+        }
+        return;
+      }
       log(`request failed: ${e.stack || e.message}`);
       if (!res.headersSent) {
         if (path.startsWith("/v1/messages") && !path.includes("count_tokens"))

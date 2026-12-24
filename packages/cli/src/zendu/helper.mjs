@@ -1034,14 +1034,16 @@ async function exitIp(proxy) {
 }
 
 async function waitIpChange(before, proxy, waitMs) {
-  const deadline = Date.now() + waitMs;
+  const deadline = Date.now() + Math.max(0, waitMs);
   let last = null;
-  while (Date.now() < deadline) {
+  for (;;) {
     last = await exitIp(proxy).catch(() => null);
     if (last && (!before || last !== before)) return last;
-    await sleep(1_500);
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await sleep(Math.min(1_500, left));
   }
-  if (last) warn(`route unchanged after ${Math.round(waitMs / 1000)}s (${last})`);
+  if (last) warn(`route unchanged after ${Math.round(Math.max(0, waitMs) / 1000)}s (${last})`);
   return null;
 }
 
@@ -1172,6 +1174,7 @@ function httpsDownload(url, dest) {
         out.on("finish", () => {
           out.close(() => {
             try {
+              fs.rmSync(dest, { force: true });
               fs.renameSync(tmp, dest);
             } catch {}
             resolve();
@@ -1219,6 +1222,23 @@ async function downloadUsque() {
   if (!extracted) {
     const r = await runCmd("busybox", ["unzip", "-o", zipPath, "-d", extractDir], { timeout: 90_000 });
     extracted = r.code === 0;
+  }
+  if (!extracted && IS_WIN) {
+    const ps = (await which("powershell")) || (await which("pwsh"));
+    if (ps) {
+      const q = (s) => s.replace(/'/g, "''");
+      const r = await runCmd(
+        ps,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Expand-Archive -LiteralPath '${q(zipPath)}' -DestinationPath '${q(extractDir)}' -Force`,
+        ],
+        { timeout: 90_000 },
+      );
+      extracted = r.code === 0;
+    }
   }
   if (!extracted) throw new Error("could not extract usque archive (need unzip, tar, or python3)");
   const wanted = IS_WIN ? "usque.exe" : "usque";
@@ -1389,7 +1409,7 @@ function pruneSlotConfigs(dir) {
   } catch {}
 }
 
-async function spawnQueueNode(usqueBin, slot, genId) {
+async function spawnQueueNode(ctx, usqueBin, slot, genId) {
   ensureDir(QUEUE_DIR);
   const dir = path.join(QUEUE_DIR, `slot-${slot}`);
   ensureDir(dir);
@@ -1401,7 +1421,15 @@ async function spawnQueueNode(usqueBin, slot, genId) {
   );
   if (reg.code !== 0 || !isRegularFile(cfgPath)) {
     const tail = (reg.stderr + reg.stdout).trim().split(/\r?\n/).slice(-2).join(" ").slice(0, 240);
-    throw new Error(`usque register failed (${reg.code}): ${tail || "no output"}`);
+    const err = new Error(`usque register failed (${reg.code}): ${tail || "no output"}`);
+    if (isRegisterThrottle(reg.stderr + "\n" + reg.stdout) || isRegisterThrottle(tail)) err.rateLimited = true;
+    throw err;
+  }
+  if (ctx) {
+    ctx.registerCooldownUntil = 0;
+    // Hold reduced concurrency/backoff briefly after a throttle even if one in-flight
+    // registration happened to succeed, then decay back to normal once the endpoint is calm.
+    if (!ctx.lastRateLimitAt || Date.now() - ctx.lastRateLimitAt > 30_000) ctx.registerBackoffMs = 0;
   }
   const port = await freeLocalPort();
   const proc = spawn(usqueBin, ["-c", cfgPath, "http-proxy", "-b", "127.0.0.1", "-p", String(port), "--system-dns"], {
@@ -1565,6 +1593,15 @@ function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
   });
 }
 
+function parseRetryAfterValue(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return 0;
+  const secs = Number(text);
+  if (Number.isFinite(secs) && secs >= 0) return Math.floor(secs);
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? Math.max(0, Math.ceil((at - Date.now()) / 1000)) : 0;
+}
+
 /** Detailed quota check through a local proxy port: one 1-token completion. */
 function probeUpstreamDetailed(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
   return new Promise((resolve) => {
@@ -1616,8 +1653,8 @@ function probeUpstreamDetailed(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
           const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
           status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
           for (const line of lines.slice(1)) {
-            const m = /^retry-after:\s*(\d+)/i.exec(line);
-            if (m) retryAfter = Number(m[1] || 0);
+            const m = /^retry-after:\s*(.+)$/i.exec(line);
+            if (m) retryAfter = parseRetryAfterValue(m[1]);
           }
           body = head.subarray(headerEnd + 4).toString("utf8");
         } else {
@@ -1816,7 +1853,11 @@ function retireNode(ctx, node, reason) {
 
 function reconcileQueue(ctx) {
   if (ctx.stopping) return;
-  if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) return;
+  const now = Date.now();
+  if (ctx.probeCooldownUntil && now < ctx.probeCooldownUntil) return;
+  // Registration throttling (for example Cloudflare 1015 on the register endpoint) is a
+  // distinct failure from a dry free tier: pause new registrations and recover with one slot.
+  if (ctx.registerCooldownUntil && now < ctx.registerCooldownUntil) return;
   const want = 1 + CFG.queueSize;
   const maxSlots = want + CFG.queueConcurrency + 2;
   for (let slot = 0; slot < maxSlots; slot++) {
@@ -1827,10 +1868,17 @@ function reconcileQueue(ctx) {
     const have = activeCount + ctx.queue.length + ctx.pending.size + Math.max(incoming, activeCount ? 0 : 0);
     const target = want + (incoming && !activeCount ? 0 : 0);
     if (have >= target) return;
-    if (ctx.pending.size >= CFG.queueConcurrency) return;
+    const maxConcurrency = ctx.registerBackoffMs > 0 ? 1 : CFG.queueConcurrency;
+    if (ctx.pending.size >= maxConcurrency) return;
     if (ctx.nodes.has(slot) || ctx.pending.has(slot)) continue;
     provisionSlot(ctx, slot);
   }
+}
+
+function isRegisterThrottle(text) {
+  return /error code:\s*1015|HTTP\/[\d.]+\s*429|\b429\b|rate limit|too many requests|failed to parse error response|invalid character .*looking for beginning of value/i.test(
+    String(text || ""),
+  );
 }
 
 async function provisionSlot(ctx, slot) {
@@ -1840,10 +1888,12 @@ async function provisionSlot(ctx, slot) {
   try {
     const usqueBin = await ensureUsque();
     for (let attempt = 1; attempt <= CFG.queueRetries && !ctx.stopping; attempt++) {
+      const gateNow = Date.now();
+      if (ctx.probeCooldownUntil > gateNow || ctx.registerCooldownUntil > gateNow) break;
       const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
       let node = null;
       try {
-        node = await spawnQueueNode(usqueBin, slot, id);
+        node = await spawnQueueNode(ctx, usqueBin, slot, id);
         const duplicateIp =
           ctx.spent.has(node.ip) ||
           (ctx.active && ctx.active.ip === node.ip) ||
@@ -1901,18 +1951,37 @@ async function provisionSlot(ctx, slot) {
         return;
       } catch (e) {
         if (node) killNode(node);
+        if (e?.rateLimited) {
+          const now = Date.now();
+          if (now - (ctx.lastRateLimitAt || 0) > 5_000) {
+            ctx.registerBackoffMs = Math.min(Math.max(15_000, (ctx.registerBackoffMs || 0) * 2), 300_000);
+            ctx.lastRateLimitAt = now;
+          }
+          ctx.registerCooldownUntil = Math.max(ctx.registerCooldownUntil || 0, now + ctx.registerBackoffMs);
+          routerLog(
+            `slot ${slot} registration throttled (${e.message.slice(0, 160)}); backing off ${Math.round(ctx.registerBackoffMs / 1000)}s with concurrency 1`,
+          );
+          await sleep(150);
+          break;
+        }
         routerLog(`slot ${slot} provision attempt ${attempt}/${CFG.queueRetries} failed: ${e.message}`);
         await sleep(800);
       }
     }
-    if (CFG.queueProbe && !(ctx.probeCooldownUntil > Date.now())) {
+    if (
+      CFG.queueProbe &&
+      !(ctx.probeCooldownUntil > Date.now()) &&
+      !(ctx.registerCooldownUntil > Date.now())
+    ) {
       ctx.probeCooldownUntil = Date.now() + 30_000;
     }
     routerLog(`slot ${slot} provision cycle exhausted; retrying shortly`);
   } finally {
     ctx.pending.delete(slot);
     if (keepRetrying && !ctx.stopping) {
-      const t = setTimeout(() => reconcileQueue(ctx), 2_500);
+      const nextAt = Math.max(ctx.probeCooldownUntil || 0, ctx.registerCooldownUntil || 0);
+      const delay = Math.max(2_500, Math.min(nextAt - Date.now() + 250, 300_000));
+      const t = setTimeout(() => reconcileQueue(ctx), delay);
       if (t.unref) t.unref();
       reconcileQueue(ctx);
     }
@@ -2005,6 +2074,10 @@ function updateRouterQuota(ctx, detail, { source = "router" } = {}) {
   const alive = detail?.alive === true ? true : detail?.alive === false ? false : null;
   const prior = ctx.quota || {};
   const changed = prior.alive !== alive || prior.retryAfter !== retryAfter;
+  // API/CLI 429s describe one request on the active exit. They update the displayed quota and
+  // wake waiters when alive again, but only router probes may pause queue provisioning;
+  // otherwise one dry API call would freeze refilling the already-working standby queue.
+  const poolPressure = source === "queue-probe" || source === "rotate-probe" || source === "router";
   ctx.quota = {
     alive,
     retryAfter,
@@ -2018,7 +2091,7 @@ function updateRouterQuota(ctx, detail, { source = "router" } = {}) {
   if (alive === true) {
     ctx.dryStreak = 0;
     ctx.probeCooldownUntil = 0;
-  } else if (alive === false) {
+  } else if (alive === false && poolPressure) {
     ctx.dryStreak = (ctx.dryStreak || 0) + 1;
     if (retryAfter > 0) {
       const waitMs =
@@ -2033,7 +2106,7 @@ function updateRouterQuota(ctx, detail, { source = "router" } = {}) {
   if (changed) {
     routerLog(
       alive === false
-        ? `quota dry${retryAfter ? ` retry-after=${retryAfter}s` : ""} via ${source} (streak ${ctx.dryStreak})`
+        ? `quota dry${retryAfter ? ` retry-after=${retryAfter}s` : ""} via ${source} (streak ${ctx.dryStreak || 0})`
         : alive === true
           ? `quota alive via ${source}`
           : `quota check inconclusive via ${source}`,
@@ -2058,6 +2131,7 @@ function startControlServer(ctx) {
     try {
       if (req.method === "GET" && url.pathname === "/status") {
         const a = ctx.active;
+        const now = Date.now();
         return send(200, {
           ready: Boolean(a && !a.killed && !nodeExited(a)),
           ip: a?.ip ?? null,
@@ -2069,7 +2143,13 @@ function startControlServer(ctx) {
           rotations: ctx.rotations,
           standby: ctx.queue.length > 0,
           standbyIp: ctx.queue[0]?.ip ?? null,
-          queue: ctx.queue.map((n) => ({ slot: n.slot, port: n.port, ip: n.ip })),
+          queue: ctx.queue.map((n) => ({
+            slot: n.slot,
+            port: n.port,
+            ip: n.ip,
+            verifiedAt: n.verifiedAt || null,
+            clean: true,
+          })),
           queueSize: ctx.queue.length,
           targetQueue: CFG.queueSize,
           provisioning: ctx.pending.size,
@@ -2078,13 +2158,22 @@ function startControlServer(ctx) {
           lastError: ctx.lastError,
           quota: {
             ...ctx.quota,
-            fresh: ctx.quota.until > Date.now(),
+            fresh: ctx.quota.until > now,
             dry: ctx.quota.alive === false,
             retryAt: ctx.quota.until > 0 ? new Date(ctx.quota.until).toISOString() : null,
             dryStreak: ctx.dryStreak || 0,
-            recheckAt: ctx.probeCooldownUntil > Date.now() ? new Date(ctx.probeCooldownUntil).toISOString() : null,
+            recheckAt: ctx.probeCooldownUntil > now ? new Date(ctx.probeCooldownUntil).toISOString() : null,
           },
-          updatedAt: Date.now(),
+          pool: {
+            dry: Boolean(ctx.probeCooldownUntil > now),
+            until: ctx.probeCooldownUntil > now ? new Date(ctx.probeCooldownUntil).toISOString() : null,
+            dryStreak: ctx.dryStreak || 0,
+            provisioning: ctx.pending.size,
+            registerBackoffMs: ctx.registerBackoffMs || 0,
+            registerCooldownUntil:
+              ctx.registerCooldownUntil > now ? new Date(ctx.registerCooldownUntil).toISOString() : null,
+          },
+          updatedAt: now,
         });
       }
       if (req.method === "POST" && url.pathname === "/quota") {
@@ -2130,8 +2219,9 @@ function startControlServer(ctx) {
 
 async function nodeStillClean(ctx, node) {
   if (!CFG.queueProbe) return true;
-  const fresh =
-    node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs && ctx.quota.alive !== false;
+  // Freshness is about this exit's own verified probe, not a quota report made through some
+  // other (possibly already rotated-away) exit by the API or CLI.
+  const fresh = node.verifiedAt && Date.now() - node.verifiedAt <= CFG.queueVerifyTtlMs;
   if (fresh) return true;
   const verdict = await probeUpstreamDetailed(node.port, CFG.probeTimeoutMs);
   if (verdict.alive === true) {
@@ -2307,6 +2397,9 @@ async function cmdRouteServe() {
     lastError: null,
     probeCooldownUntil: 0,
     dryStreak: 0,
+    registerBackoffMs: 0,
+    registerCooldownUntil: 0,
+    lastRateLimitAt: 0,
     stopping: false,
     frontServer: null,
     controlServer: null,
@@ -2398,6 +2491,11 @@ async function cmdRouteServe() {
 
   process.on("SIGTERM", () => shutdownRouter(ctx));
   process.on("SIGINT", () => shutdownRouter(ctx));
+  if (IS_WIN) {
+    try {
+      process.on("SIGBREAK", () => shutdownRouter(ctx));
+    } catch {}
+  }
   await new Promise(() => {});
   return 0;
 }
@@ -2622,6 +2720,11 @@ function ancestorsOf(pid) {
 }
 
 async function killEngines() {
+  if (IS_WIN) {
+    await runCmd("taskkill", ["/F", "/IM", "opencode.exe"], { timeout: 10_000 });
+    await runCmd("taskkill", ["/F", "/IM", "opencode-ai.exe"], { timeout: 10_000 });
+    return;
+  }
   if (!fs.existsSync("/proc")) {
     for (const name of ["opencode"]) await runCmd("pkill", ["-TERM", "-x", name]);
     await sleep(800);
@@ -3164,7 +3267,8 @@ async function cmdStatus() {
 
 function diskFree() {
   try {
-    const s = fs.statfsSync("/");
+    const root = IS_WIN ? path.parse(CFG.stateDir || HOME).root || path.parse(HOME).root : "/";
+    const s = fs.statfsSync(root || "/");
     return `${Math.round((s.bfree * s.bsize) / 1_048_576)}MB free`;
   } catch {
     return "unknown";
@@ -3252,10 +3356,12 @@ async function cmdDoctor() {
   const url = tunnelUrl();
   if (url) add("tunnel", await tunnelProbe(url), url);
   else add("tunnel", true, "not registered (pair links are on demand)");
-  const units = await runCmd("systemctl", ["is-active", CFG.webUnit], { timeout: 10_000 });
-  add("web unit", units.stdout.trim() === "active", units.stdout.trim() || "unknown");
-  const port = await runCmd("ss", ["-lnt"], { timeout: 10_000 });
-  add("port", new RegExp(`:${CFG.port}\\b`).test(port.stdout), `tcp/${CFG.port}`);
+  // Process/port checks must work for a rootless user on Linux and Windows: no systemctl/ss.
+  const webUp = await portOpen(CFG.port, 1_000);
+  add("web", webUp, webUp ? `listening on tcp/${CFG.port}` : `not listening on tcp/${CFG.port} · run: zenducode web start`);
+  const apiPort = Number(pick("ZENDU_API_PORT", 4000));
+  const apiUp = await portOpen(apiPort, 1_000);
+  add("api", apiUp, apiUp ? `listening on tcp/${apiPort}` : `not listening on tcp/${apiPort} · run: zenducode api`);
   add("disk", !/100%/.test(diskFree()), diskFree());
   const failed = checks.filter((c) => !c.ok);
   for (const c of checks) console.log(`${c.ok ? "ok  " : "FAIL"}  ${c.name.padEnd(9)} ${c.note}`);
@@ -3682,6 +3788,17 @@ export async function main(argv = process.argv.slice(2)) {
       return 2;
   }
 }
+
+/** Test hooks for offline smoke scripts; not used by the CLI paths. */
+export const __routerTest = {
+  CFG,
+  updateRouterQuota,
+  isRegisterThrottle,
+  waitIpChange,
+  probeUpstreamDetailed,
+  parseEnvFile,
+  parseRetryAfterValue,
+};
 
 const directRun = !EMBEDDED && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF);
 if (directRun) {

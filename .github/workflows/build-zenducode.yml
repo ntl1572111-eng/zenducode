@@ -164,6 +164,7 @@ jobs:
           ZENDUCODE_ENV=/dev/null ./zenducode-linux-x64 help | grep -q 'zenducode api'
           node scripts/smoke-api.mjs ./zenducode-linux-x64
           node scripts/smoke-reset.mjs ./zenducode-linux-x64
+          node scripts/smoke-router.mjs packages/cli/src/zendu/helper.mjs
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true'
@@ -213,6 +214,10 @@ jobs:
           if (($qh -join "`n") -notmatch 'quota') { throw "quota help missing" }
           node scripts/smoke-api.mjs $exe.FullName
           if ($LASTEXITCODE -ne 0) { throw "smoke-api failed" }
+          node scripts/smoke-reset.mjs $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "smoke-reset failed" }
+          node scripts/smoke-router.mjs packages/cli/src/zendu/helper.mjs
+          if ($LASTEXITCODE -ne 0) { throw "smoke-router failed" }
 
   publish:
     needs: [build, smoke-windows]

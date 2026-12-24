@@ -11,10 +11,10 @@
 #
 # Flags (when running the file directly):
 #   --tag <tag>          release tag with the engine assets     (default: v1.2)
-# #   --local <path>       use a local engine binary instead of downloading
+#   --local <path>       use a local engine binary instead of downloading
 #   --token <pat>        GitHub token for a private repo (or set GH_TOKEN / ZENDUCODE_TOKEN)
 #   --dir <path>         engine install directory
-# #   --wrapper <path>     wrapper path
+#   --wrapper <path>     wrapper path
 #   --env-dir <path>     config directory
 #   --state-dir <path>   state directory (router state, usque, logs)
 #   --with-service       install/enable systemd units (root only)
@@ -43,7 +43,10 @@ while [ $# -gt 0 ]; do
     --with-service) WANT_SERVICE=1; shift ;;
     --with-warp-cli) WANT_WARP_CLI=1; shift ;;
     --no-warm) WANT_WARM=0; shift ;;
-    --help|-h) sed -n '2,22p' "$0"; exit 0 ;;
+    --help|-h)
+      awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]:-$0}"
+      exit 0
+      ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
@@ -109,7 +112,16 @@ api() {
 fetch_release_asset() {
   local id=""
   id="$(api "https://api.github.com/repos/$REPO/releases/tags/$TAG" 2>/dev/null \
-    | awk -v name="$ASSET" 'match($0, /"id": *[0-9]+/) { id = substr($0, RSTART + 5, RLENGTH - 5); gsub(/[^0-9]/, "", id) } index($0, "\"name\": \"" name "\"") { print id; exit }' || true)"
+    | awk -v name="$ASSET" '
+        /"id"[[:space:]]*:/ {
+          line = $0
+          sub(/.*"id"[[:space:]]*:[[:space:]]*/, "", line)
+          sub(/[^0-9].*/, "", line)
+          if (line != "") last = line
+        }
+        /"name"[[:space:]]*:/ && !found && index($0, "\"" name "\"") { found = 1; hit = last }
+        END { if (found) print hit }
+      ' || true)"
   say "downloading $ASSET (release $TAG)"
   if [ -n "$id" ]; then
     if [ -n "$TOKEN" ]; then
@@ -198,8 +210,8 @@ ZENDU_MODEL=opencode/deepseek-v4.1-flash-free
 
 # Egress: rootless userspace router on loopback (no root, no system packages).
 # The router keeps a FIFO queue of pre-warmed clean exits; ZENDU_QUEUE_SIZE is how many stand
-# ready beyond the active one. ZENDU_QUEUE_PROBE=1 additionally spends a 1-token request to
-# verify quota per new exit (off by default: fresh identities are checked via trace + spent set).
+# ready beyond the active one. ZENDU_QUEUE_PROBE=1 (the default) spends a 1-token request to
+# verify quota per new exit before it enters the queue; 0 skips the probe.
 ZENDU_PROXY=$PROXY
 ZENDU_WARP_PORT=$WARP_PORT
 ZENDU_ROUTE_BACKEND=rootless
@@ -414,7 +426,7 @@ say "installing prompts and slash commands"
 
 if [ "$WANT_WARM" -eq 1 ]; then
   say "warming rootless exit router (downloads usque into $STATE_DIR/bin on first run)"
-  "$WRAPPER" route-ensure || warn "router warm-up failed (offline?); it will start on first use: zenducode route-ensure"
+  "$WRAPPER" route-ensure --no-wait || warn "router warm-up failed (offline?); it will start on first use: zenducode route-ensure"
 fi
 
 # --------------------------------------------------------------------- verify

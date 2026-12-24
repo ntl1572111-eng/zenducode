@@ -41,7 +41,9 @@ if (-not $Wrapper) { $Wrapper = Join-Path $Base "zenducode.cmd" }
 $EnvFile = Join-Path $EnvDir "zenducode.env"
 
 if ($Help) {
-  Get-Content $PSCommandPath | Select-Object -First 22
+  Get-Content $PSCommandPath | ForEach-Object {
+    if ($_ -match '^#') { $_ -replace '^# ?', '' } else { break }
+  }
   exit 0
 }
 
@@ -149,7 +151,7 @@ if (-not $NoWarm) {
   Say "warming rootless exit router (downloads usque.exe on first run)"
   $env:ZENDUCODE_ENV = $EnvFile
   $env:ZENDU_STATE_DIR = $StateDir
-  & $Engine route-ensure
+  & $Engine route-ensure --no-wait
   if ($LASTEXITCODE -ne 0) { Warn "router warm-up failed (offline?); it starts on first use: zenducode route-ensure" }
 }
 
