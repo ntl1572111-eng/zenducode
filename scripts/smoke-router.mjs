@@ -28,13 +28,29 @@ function listen(server) {
 }
 
 async function main() {
+  // Keep the sidecar on the explicit route proxy even when the host exports proxy exclusions.
+  for (const key of [
+    "NO_PROXY",
+    "no_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+  ]) {
+    delete process.env[key];
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zenducode-router-smoke-"));
   let mode = { status: 200, headers: {}, body: '{"choices":[{"message":{"content":"ok"}}]}' };
   let upstreamHits = 0;
+  let lastRequest = null;
   const upstream = http.createServer((req, res) => {
-    req.resume();
+    let raw = "";
+    req.on("data", (c) => (raw += c));
     req.on("end", () => {
       upstreamHits++;
+      lastRequest = { headers: req.headers, body: raw };
       res.writeHead(mode.status, { "content-type": "application/json", ...mode.headers });
       res.end(mode.body);
     });
@@ -48,16 +64,33 @@ async function main() {
       const end = head.indexOf("\r\n\r\n");
       if (end === -1) return;
       client.removeListener("data", onData);
+      const lines = head.subarray(0, end).toString("latin1").split("\r\n");
+      const line = lines[0] || "";
+      const connect = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);
+      const absolute = /^([A-Z]+)\s+http:\/\/[^/\s]+(\/[^\s]*)?\s+HTTP\/(1\.[01])$/i.exec(line);
+      if (!connect && !absolute) {
+        client.end("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const rest = head.subarray(end + 4);
       const target = net.connect({ host: "127.0.0.1", port: upstreamPort });
-      target.on("error", () => client.destroy());
-      client.on("error", () => target.destroy());
       target.on("connect", () => {
-        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        const rest = head.subarray(end + 4);
-        if (rest.length) target.write(rest);
+        if (connect) {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (rest.length) target.write(rest);
+        } else {
+          lines[0] = `${absolute[1]} ${absolute[2] || "/"} HTTP/${absolute[3]}`;
+          const rewritten = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
+          target.write(rest.length ? Buffer.concat([rewritten, rest]) : rewritten);
+        }
         client.pipe(target);
         target.pipe(client);
+        client.resume();
       });
+      target.on("error", () => client.destroy());
+      client.on("error", () => target.destroy());
+      client.on("close", () => target.destroy());
+      target.on("close", () => client.destroy());
     };
     client.on("data", onData);
     client.on("error", () => {});
@@ -223,9 +256,30 @@ async function main() {
 
   // Probe parser: real 200/429/non-JSON responses through a CONNECT proxy.
   mode = { status: 200, headers: {}, body: '{"choices":[{"message":{"content":"ok"}}]}' };
-  let r = await t.probeUpstreamDetailed(proxyPort, 5_000);
+  let r = await t.probeUpstreamDetailed(proxyPort, 10_000);
   assert.equal(r.alive, true, JSON.stringify(r));
   assert.equal(r.status, 200);
+  assert.ok(lastRequest, "probe did not reach upstream");
+  const probeHeaders = lastRequest.headers;
+  assert.match(String(probeHeaders["user-agent"]), /^opencode\/latest\/[^/]+\/cli$/);
+  assert.equal(probeHeaders["x-opencode-client"], "cli");
+  assert.equal(probeHeaders["x-opencode-project"], "18e62f0f6d18dec370f659f7c62e5b994dabda71");
+  const probeSid = probeHeaders["x-opencode-session"];
+  assert.match(String(probeSid), /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+  for (const header of ["x-opencode-session-id", "x-session-affinity", "x-session-id"]) {
+    assert.equal(probeHeaders[header], probeSid, `probe ${header} must match session id`);
+  }
+  const probeBody = JSON.parse(lastRequest.body);
+  assert.equal(probeBody.model, "deepseek-v4.1-flash-free");
+  assert.equal(probeBody.stream, true);
+  assert.equal(probeBody.stream_options?.include_usage, true);
+  assert.equal(probeBody.messages[0].role, "system");
+  assert.ok(probeBody.messages[0].content.length > 50_000, "official prompt missing from probe");
+  assert.deepEqual(
+    probeBody.tools.map((tool) => tool.function.name).sort(),
+    ["bash", "glob", "grep", "read"],
+  );
+  assert.equal(probeBody.tool_choice, "none");
 
   mode = {
     status: 429,

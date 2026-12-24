@@ -165,6 +165,7 @@ jobs:
           node scripts/smoke-api.mjs ./zenducode-linux-x64
           node scripts/smoke-reset.mjs ./zenducode-linux-x64
           node scripts/smoke-router.mjs packages/cli/src/zendu/helper.mjs
+          node scripts/smoke-transport.mjs packages/cli/src/zendu
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true'
@@ -185,6 +186,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
 
       - uses: actions/download-artifact@v4
         with:
@@ -218,6 +223,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "smoke-reset failed" }
           node scripts/smoke-router.mjs packages/cli/src/zendu/helper.mjs
           if ($LASTEXITCODE -ne 0) { throw "smoke-router failed" }
+          node scripts/smoke-transport.mjs packages/cli/src/zendu
+          if ($LASTEXITCODE -ne 0) { throw "smoke-transport failed" }
 
   publish:
     needs: [build, smoke-windows]

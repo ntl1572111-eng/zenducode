@@ -37,6 +37,8 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { runApi } from "./api.mjs";
+import { fingerprintHeaders, newSessionId, prepareFingerprintPayload } from "./fingerprint.mjs";
+import { bunFetchRequest, withEphemeralBunClient } from "./bun-transport.mjs";
 
 const IS_WIN = process.platform === "win32";
 const HOME = os.homedir();
@@ -1497,104 +1499,118 @@ async function spawnQueueNode(ctx, usqueBin, slot, genId) {
   return node;
 }
 
-/** One tiny upstream completion through a candidate exit. True = clean, false = spent, null = unreachable. */
-function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
-  return new Promise((resolve) => {
-    const url = new URL(CFG.probeUrl);
-    const host = url.hostname;
-    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
-    const reqPath = url.pathname + url.search;
-    const model = CFG.probeModel || (String(CFG.model).includes("/") ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1) : String(CFG.model));
-    const payload = Buffer.from(
-      JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false }),
-    );
-    let done = false;
-    let sock;
-    const finish = (val) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try {
-        sock?.destroy();
-      } catch {}
-      resolve(val);
-    };
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    const sendHttp = (stream) => {
-      const raw =
-        `POST ${reqPath} HTTP/1.1\r\n` +
-        `Host: ${host}\r\n` +
-        `Authorization: Bearer public\r\n` +
-        `User-Agent: opencode/2.5.1\r\n` +
-        `Content-Type: application/json\r\n` +
-        `Accept: application/json\r\n` +
-        `Content-Length: ${payload.length}\r\n` +
-        `Connection: close\r\n\r\n`;
-      let head = Buffer.alloc(0);
-      let body = "";
-      let headerEnd = -1;
-      let status = 0;
-      stream.on("data", (chunk) => {
-        if (headerEnd === -1) {
-          head = Buffer.concat([head, chunk]);
-          headerEnd = head.indexOf("\r\n\r\n");
-          if (headerEnd === -1) {
-            if (head.length > 65_536) finish(null);
-            return;
-          }
-          const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
-          status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
-          body = head.subarray(headerEnd + 4).toString("utf8");
-        } else {
-          body += chunk.toString("utf8");
-        }
-        if (body.length > 262_144) finish(null);
-      });
-      stream.on("end", () => {
-        if (status === 200 && /"choices"\s*:/.test(body) && !PROBE_QUOTA_RE.test(body)) return finish(true);
-        if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(body)) return finish(false);
-        finish(null);
-      });
-      stream.on("error", () => finish(null));
-      stream.write(raw, "latin1");
-      stream.write(payload);
-    };
-    try {
-      sock = net.connect({ host: "127.0.0.1", port: proxyPort });
-    } catch {
-      return finish(null);
-    }
-    sock.on("error", () => finish(null));
-    sock.on("connect", () => {
-      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
-    });
-    let head = Buffer.alloc(0);
-    const onData = (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      const idx = head.indexOf("\r\n\r\n");
-      if (idx === -1) {
-        if (head.length > 65_536) finish(null);
-        return;
-      }
-      sock.removeListener("data", onData);
-      const statusLine = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
-      const code = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(statusLine) || [])[1] || 0);
-      if (code !== 200) return finish(null);
-      const rest = head.subarray(idx + 4);
-      if (url.protocol === "https:") {
-        const secure = tls.connect({ socket: sock, servername: host });
-        secure.on("error", () => finish(null));
-        secure.once("secureConnect", () => {
-          if (rest.length) secure.unshift(rest);
-          sendHttp(secure);
-        });
-      } else {
-        if (rest.length) sock.unshift(rest);
-        sendHttp(sock);
-      }
-    };
-    sock.on("data", onData);
+function probeModelName() {
+  return (
+    CFG.probeModel ||
+    (String(CFG.model).includes("/")
+      ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1)
+      : String(CFG.model))
+  );
+}
+
+function buildProbeRequest() {
+  const model = probeModelName();
+  const payload = prepareFingerprintPayload({
+    model,
+    messages: [{ role: "user", content: "." }],
+    max_tokens: 16,
   });
+  return { model, body: JSON.stringify(payload) };
+}
+
+/** One tiny fingerprinted completion through a candidate exit, via Bun fetch. */
+async function runUpstreamProbe(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
+  const { model, body } = buildProbeRequest();
+  const headers = fingerprintHeaders({
+    sessionId: newSessionId(),
+    upstreamKey: process.env.ZENDU_UPSTREAM_KEY || "public",
+  });
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(
+    () => {
+      timedOut = true;
+      try {
+        ac.abort();
+      } catch {}
+    },
+    Math.max(100, Number(timeoutMs) || CFG.probeTimeoutMs),
+  );
+  try {
+    return await withEphemeralBunClient(async (client) => {
+      let res;
+      try {
+        res = await bunFetchRequest({
+          targetUrl: CFG.probeUrl,
+          method: "POST",
+          headers,
+          body,
+          proxyUrl: `http://127.0.0.1:${proxyPort}`,
+          timeoutMs,
+          signal: ac.signal,
+          client,
+        });
+      } catch (e) {
+        return {
+          alive: null,
+          status: 0,
+          retryAfter: 0,
+          model,
+          error: ac.signal.aborted || timedOut ? "timeout" : e.message,
+        };
+      }
+      let text = "";
+      let oversized = false;
+      try {
+        for await (const chunk of res.stream) {
+          text += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+          if (text.length > 262_144) {
+            oversized = true;
+            try {
+              res.stream.destroy();
+            } catch {}
+            break;
+          }
+        }
+      } catch (e) {
+        if (!oversized && !ac.signal.aborted && !timedOut) {
+          return { alive: null, status: Number(res.status || 0), retryAfter: 0, model, error: e.message };
+        }
+      }
+      if (oversized) return { alive: null, status: Number(res.status || 0), retryAfter: 0, model, error: "oversized body" };
+      if (timedOut || ac.signal.aborted) {
+        return { alive: null, status: Number(res.status || 0), retryAfter: 0, model, error: "timeout" };
+      }
+      const status = Number(res.status || 0);
+      const retryAfter = parseRetryAfterValue(res.headers?.["retry-after"] || 0);
+      let message = "";
+      try {
+        const parsed = JSON.parse(text);
+        message = parsed?.error?.message || parsed?.message || "";
+      } catch {
+        message = text.slice(0, 200);
+      }
+      if (status === 200 && /"choices"\s*:/.test(text) && !PROBE_QUOTA_RE.test(text)) {
+        return { alive: true, status, retryAfter: 0, model, message: "" };
+      }
+      if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(text)) {
+        return { alive: false, status, retryAfter, model, message };
+      }
+      return { alive: null, status, retryAfter, model, message };
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function probeUpstream(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
+  return runUpstreamProbe(proxyPort, timeoutMs).then((verdict) =>
+    verdict.alive === true ? true : verdict.alive === false ? false : null,
+  );
+}
+
+async function probeUpstreamDetailed(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
+  return await runUpstreamProbe(proxyPort, timeoutMs);
 }
 
 function parseRetryAfterValue(raw) {
@@ -1604,124 +1620,6 @@ function parseRetryAfterValue(raw) {
   if (Number.isFinite(secs) && secs >= 0) return Math.floor(secs);
   const at = Date.parse(text);
   return Number.isFinite(at) ? Math.max(0, Math.ceil((at - Date.now()) / 1000)) : 0;
-}
-
-/** Detailed quota check through a local proxy port: one 1-token completion. */
-function probeUpstreamDetailed(proxyPort, timeoutMs = CFG.probeTimeoutMs) {
-  return new Promise((resolve) => {
-    const url = new URL(CFG.probeUrl);
-    const host = url.hostname;
-    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
-    const reqPath = url.pathname + url.search;
-    const model =
-      CFG.probeModel ||
-      (String(CFG.model).includes("/") ? String(CFG.model).slice(String(CFG.model).indexOf("/") + 1) : String(CFG.model));
-    const payload = Buffer.from(
-      JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false }),
-    );
-    let done = false;
-    let sock;
-    const finish = (val) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try {
-        sock?.destroy();
-      } catch {}
-      resolve(val);
-    };
-    const timer = setTimeout(() => finish({ alive: null, error: "timeout", model }), timeoutMs);
-    const sendHttp = (stream) => {
-      const raw =
-        `POST ${reqPath} HTTP/1.1\r\n` +
-        `Host: ${host}\r\n` +
-        `Authorization: Bearer ${process.env.ZENDU_UPSTREAM_KEY || "public"}\r\n` +
-        `User-Agent: opencode/2.5.1\r\n` +
-        `Content-Type: application/json\r\n` +
-        `Accept: application/json\r\n` +
-        `Content-Length: ${payload.length}\r\n` +
-        `Connection: close\r\n\r\n`;
-      let head = Buffer.alloc(0);
-      let body = "";
-      let headerEnd = -1;
-      let status = 0;
-      let retryAfter = 0;
-      stream.on("data", (chunk) => {
-        if (headerEnd === -1) {
-          head = Buffer.concat([head, chunk]);
-          headerEnd = head.indexOf("\r\n\r\n");
-          if (headerEnd === -1) {
-            if (head.length > 65_536) finish({ alive: null, error: "oversized headers", model });
-            return;
-          }
-          const lines = head.subarray(0, headerEnd).toString("latin1").split("\r\n");
-          status = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(lines[0] || "") || [])[1] || 0);
-          for (const line of lines.slice(1)) {
-            const m = /^retry-after:\s*(.+)$/i.exec(line);
-            if (m) retryAfter = parseRetryAfterValue(m[1]);
-          }
-          body = head.subarray(headerEnd + 4).toString("utf8");
-        } else {
-          body += chunk.toString("utf8");
-        }
-        if (body.length > 262_144) finish({ alive: null, status, retryAfter, error: "oversized body", model });
-      });
-      stream.on("end", () => {
-        let message = "";
-        try {
-          const parsed = JSON.parse(body);
-          message = parsed?.error?.message || parsed?.message || "";
-        } catch {
-          message = body.slice(0, 200);
-        }
-        if (status === 200 && /"choices"\s*:/.test(body) && !PROBE_QUOTA_RE.test(body)) {
-          return finish({ alive: true, status, retryAfter: 0, model, message: "" });
-        }
-        if (status === 402 || status === 429 || PROBE_QUOTA_RE.test(body)) {
-          return finish({ alive: false, status, retryAfter, model, message });
-        }
-        finish({ alive: null, status, retryAfter, model, message });
-      });
-      stream.on("error", (e) => finish({ alive: null, error: e.message, model }));
-      stream.write(raw, "latin1");
-      stream.write(payload);
-    };
-    try {
-      sock = net.connect({ host: "127.0.0.1", port: proxyPort });
-    } catch (e) {
-      return finish({ alive: null, error: e.message, model });
-    }
-    sock.on("error", (e) => finish({ alive: null, error: e.message, model }));
-    sock.on("connect", () => {
-      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
-    });
-    let head = Buffer.alloc(0);
-    const onData = (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      const idx = head.indexOf("\r\n\r\n");
-      if (idx === -1) {
-        if (head.length > 65_536) finish({ alive: null, error: "proxy oversized headers", model });
-        return;
-      }
-      sock.removeListener("data", onData);
-      const statusLine = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
-      const code = Number((/^HTTP\/[\d.]+ (\d{3})/.exec(statusLine) || [])[1] || 0);
-      if (code !== 200) return finish({ alive: null, error: `proxy CONNECT ${code}`, model });
-      const rest = head.subarray(idx + 4);
-      if (url.protocol === "https:") {
-        const secure = tls.connect({ socket: sock, servername: host });
-        secure.on("error", (e) => finish({ alive: null, error: e.message, model }));
-        secure.once("secureConnect", () => {
-          if (rest.length) secure.unshift(rest);
-          sendHttp(secure);
-        });
-      } else {
-        if (rest.length) sock.unshift(rest);
-        sendHttp(sock);
-      }
-    };
-    sock.on("data", onData);
-  });
 }
 
 function proxyPortOf(proxy) {

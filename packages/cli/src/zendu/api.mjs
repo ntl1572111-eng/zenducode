@@ -15,6 +15,8 @@ import { spawn } from "node:child_process";
 import { Transform } from "node:stream";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { fingerprintHeaders, newSessionId, prepareFingerprintPayload } from "./fingerprint.mjs";
+import { bunFetchRequest, shutdownTransports } from "./bun-transport.mjs";
 
 const EMBEDDED = process.env.ZENDU_EMBEDDED === "1";
 const SELF_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -469,6 +471,133 @@ function parseSSE(raw) {
   }
   if (!data.length) return null;
   return { event, data: data.join("\n") };
+}
+
+function parseSSEPayloads(text) {
+  const out = [];
+  let data = [];
+  const flush = () => {
+    if (!data.length) return;
+    const raw = data.join("\n").trim();
+    data = [];
+    if (!raw || raw === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") out.push(parsed);
+    } catch {}
+  };
+  for (const line of String(text || "").replace(/\r\n/g, "\n").split("\n")) {
+    if (line === "") flush();
+    else if (line.startsWith("data:")) {
+      let part = line.slice(5);
+      if (part.startsWith(" ")) part = part.slice(1);
+      data.push(part);
+    }
+  }
+  flush();
+  return out;
+}
+
+/** Collapse an always-streaming upstream SSE response into one OpenAI chat.completion object. */
+function aggregateSSEToOpenAI(text, fallbackModel = "") {
+  const chunks = parseSSEPayloads(text);
+  let id = null;
+  let created = null;
+  let model = fallbackModel || null;
+  let content = "";
+  let reasoning = "";
+  let finish = null;
+  let usage = null;
+  let sawChunk = false;
+  const toolMap = new Map();
+  for (const chunk of chunks) {
+    if (!chunk || typeof chunk !== "object") continue;
+    if (chunk.error) {
+      const message = chunk.error.message || chunk.message || "upstream stream error";
+      throw new Error(message);
+    }
+    sawChunk = true;
+    if (chunk.id) id = chunk.id;
+    if (chunk.created) created = chunk.created;
+    if (chunk.model) model = chunk.model;
+    if (chunk.usage) usage = chunk.usage;
+    const choice = (chunk.choices && chunk.choices[0]) || null;
+    if (!choice) continue;
+    const delta = choice.delta || {};
+    if (typeof delta.content === "string") content += delta.content;
+    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+    else if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const index = Number.isInteger(tc.index) ? tc.index : toolMap.size;
+        let entry = toolMap.get(index);
+        if (!entry) {
+          entry = {
+            id: tc.id || "",
+            type: tc.type || "function",
+            function: { name: "", arguments: "" },
+          };
+          toolMap.set(index, entry);
+        }
+        if (tc.id) entry.id = tc.id;
+        if (tc.type) entry.type = tc.type;
+        if (typeof tc.function?.name === "string") entry.function.name += tc.function.name;
+        if (typeof tc.function?.arguments === "string") entry.function.arguments += tc.function.arguments;
+      }
+    }
+    if (choice.finish_reason) finish = choice.finish_reason;
+  }
+  if (!sawChunk) return null;
+  const toolCalls = [...toolMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, entry]) => ({
+      id: entry.id || randomID("call_"),
+      type: entry.type || "function",
+      function: {
+        name: entry.function.name,
+        arguments: entry.function.arguments || "{}",
+      },
+    }));
+  const message = {
+    role: "assistant",
+    content: content.length ? content : toolCalls.length ? null : "",
+  };
+  if (reasoning.length) message.reasoning_content = reasoning;
+  if (toolCalls.length) message.tool_calls = toolCalls;
+  return {
+    id: id || randomID("chatcmpl-"),
+    object: "chat.completion",
+    created: created || Math.floor(Date.now() / 1000),
+    model: model || fallbackModel || "zenducode",
+    choices: [
+      {
+        index: 0,
+        message,
+        finish_reason: finish || (toolCalls.length ? "tool_calls" : "stop"),
+      },
+    ],
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  };
+}
+
+function parseUpstreamCompletion(text, fallbackModel = "") {
+  const trimmed = String(text || "").trim();
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {}
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed.error) {
+        const err = new Error(parsed.error.message || parsed.message || "upstream error");
+        err.body = parsed;
+        throw err;
+      }
+      return parsed;
+    }
+  }
+  return aggregateSSEToOpenAI(text, fallbackModel);
 }
 
 /* ------------------------------------------------------------- route control */
@@ -1110,138 +1239,40 @@ Environment:
       req.on("error", (e) => finish(e));
     });
 
-  /** Normalise standby signals across router versions; unknown fields are not "available". */
-  const standbyState = (st) => {
-    if (!st || typeof st !== "object") return { known: false, available: false, sig: "" };
-    const queue = Array.isArray(st.queue) ? st.queue : null;
-    const queueSizeRaw = Number(st.queueSize);
-    const queueSize = Number.isFinite(queueSizeRaw) ? queueSizeRaw : queue ? queue.length : null;
-    let known = false;
-    let available = false;
-    const clean = [st.cleanStandby, st.cleanQueue, st.cleanQueueSize, st.cleanStandbyCount, st.standbyClean].find(
-      (v) => v !== undefined && v !== null,
-    );
-    if (typeof clean === "boolean") {
-      known = true;
-      available = clean;
-    } else if (typeof clean === "number") {
-      known = true;
-      available = clean > 0;
-    } else if (Array.isArray(clean)) {
-      known = true;
-      available = clean.length > 0;
-    } else if (typeof st.standby === "boolean") {
-      known = true;
-      available = st.standby && (queueSize === null || queueSize > 0);
-    } else if (queueSize !== null) {
-      known = true;
-      available = queueSize > 0;
-    }
-    const sig = JSON.stringify({
-      queue: queue
-        ? queue
-            .map((n) => `${n?.ip ?? n?.port ?? n?.slot ?? ""}:${n?.verifiedAt ?? ""}`)
-            .sort()
-        : null,
-      standbyIp: st.standbyIp ?? null,
-      queueSize,
-      available,
-    });
-    return { known, available, sig };
-  };
-
-  /**
-   * Hold the request until quota is confirmed alive, a clean standby appears/changes, the quota
-   * window elapses, or the client disconnects. Unknown/legacy status fields never count as alive.
-   */
-  async function waitForQuota({ signal, retryAfter, maxS, standbyBaseline = "", ignoreStandby = false }) {
-    const start = Date.now();
-    const fallbackS = Math.min(Math.max(Number(retryAfter || 5), 1), maxS);
-    let deadline = start + fallbackS * 1000 + 1_000;
-    const hardDeadline = start + maxS * 1000 + 300_000;
-    const pollMs = Math.max(100, Number(process.env.ZENDU_API_POLL_MS || 500));
-    log(`upstream quota dry (retry-after ${retryAfter || "?"}s); holding request until ${new Date(deadline).toISOString()}`);
-    for (;;) {
-      if (signal?.aborted) return null;
-      let st = null;
-      try {
-        st = await route.status(signal);
-      } catch (e) {
-        if (isAbort(e) || signal?.aborted) return null;
-      }
-      if (signal?.aborted) return null;
-      const q = st?.quota;
-      const now = Date.now();
-      if (q?.alive === true) {
-        log("router reports quota alive; retrying on active route");
-        return { reason: "alive" };
-      }
-      if (!ignoreStandby) {
-        const standby = standbyState(st);
-        if (standby.available && standby.sig !== (standbyBaseline || "")) {
-          log("clean standby available; waking held request");
-          return { reason: "standby" };
-        }
-      }
-      if (q?.alive === false && Number(q.until) > now) {
-        // Fresh router-reported retry window; extend the wait if it moved beyond ours, bounded.
-        const until = Number(q.until);
-        if (until + 1_000 > deadline && until <= hardDeadline) deadline = until + 1_000;
-      }
-      if (now >= deadline) return { reason: "deadline" };
-      const ok = await sleepAbortable(Math.min(Math.max(50, deadline - now), pollMs), signal);
-      if (!ok) return null;
-    }
-  }
-
-  /** Send one chat-completions request and transparently rotate+retry while the egress is spent. */
+  /** Send one chat-completions request and immediately rotate on quota exhaustion. */
   async function upstreamChat(payload, { signal } = {}) {
-    const body = JSON.stringify(payload);
-    const headers = {
-      authorization: `Bearer ${opts.upstreamKey}`,
-      "content-type": "application/json",
-      accept: payload.stream ? "text/event-stream" : "application/json",
-      "user-agent": "opencode/2.5.1",
-      "x-opencode-session": randomID("ses_"),
-    };
+    const upstreamPayload = prepareFingerprintPayload(payload);
+    const body = JSON.stringify(upstreamPayload);
     let rotations = 0;
-    let longDryRotations = 0;
+    let readyRotations = 0;
     let soft = 0;
-    const MAX_ROTATIONS = Math.max(10, Number(process.env.ZENDU_API_MAX_ROTATIONS || 1000));
-    const MAX_DRY_ROTATIONS = Math.max(1, Number(process.env.ZENDU_API_DRY_ROTATIONS || 3));
-    const DRY_WAIT = process.env.ZENDU_API_DRY_WAIT !== "0";
-    const DRY_WAIT_MAX_S = Math.max(60, Number(process.env.ZENDU_API_DRY_WAIT_MAX_S || 7200));
-    const ROTATE_SHORT_MS = Math.max(5_000, Number(process.env.ZENDU_API_ROTATE_SHORT_MS || 30_000));
+    let sessionId = newSessionId();
+    const MAX_ROTATIONS = Math.max(1, Number(process.env.ZENDU_API_MAX_ROTATIONS || 1000));
+    const ROTATE_TIMEOUT_MS = Math.max(
+      1_000,
+      Number(process.env.ZENDU_API_ROTATE_TIMEOUT_MS || process.env.ZENDU_API_ROTATE_SHORT_MS || 30_000),
+    );
+    const UPSTREAM_TIMEOUT_MS = Math.max(5_000, Number(process.env.ZENDU_API_UPSTREAM_TIMEOUT_MS || 120_000));
 
-    const holdUntilReady = async ({ retryAfter, standbyBaseline = "", ignoreStandby = false }) => {
-      if (!DRY_WAIT) return { aborted: false, ok: false };
-      const woke = await waitForQuota({
-        signal,
-        retryAfter,
-        maxS: DRY_WAIT_MAX_S,
-        standbyBaseline,
-        ignoreStandby,
-      });
-      if (!woke || signal?.aborted) return { aborted: true, ok: false };
-      if (woke.reason === "alive") {
-        longDryRotations = 0;
-        return { aborted: false, ok: true };
-      }
-      longDryRotations = 0;
-      log("quota window elapsed; rotating to a freshly verified exit and retrying");
+    const rotateToFresh = async (generation, reason) => {
+      if (rotations >= MAX_ROTATIONS) return false;
+      rotations++;
+      log(`rotating route (${rotations}/${MAX_ROTATIONS}): ${reason}`);
       try {
-        await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS, signal });
+        await route.rotate(generation, { timeoutMs: ROTATE_TIMEOUT_MS, signal });
       } catch (e) {
-        if (isAbort(e) || signal?.aborted) return { aborted: true, ok: false };
-        log(`rotation after quota wake is still waiting: ${e.message}; retrying on active exit`);
+        if (isAbort(e) || signal?.aborted) throw abortError();
+        log(`route rotation failed: ${e.message}`);
+        return false;
       }
-      return { aborted: false, ok: true };
+      // A fresh exit gets a fresh canonical session identity too.
+      sessionId = newSessionId();
+      return true;
     };
 
     for (;;) {
       if (signal?.aborted) return { aborted: true };
-      // Any request that arrives while another rotation is in flight waits here, so it always
-      // leaves on the fresh route instead of racing the spent one.
+      // Requests arriving while a rotation is in flight leave on the fresh route.
       try {
         await route.waitForRotation(signal);
       } catch (e) {
@@ -1254,42 +1285,46 @@ Environment:
         if (isAbort(e) || signal?.aborted) return { aborted: true };
       }
       if (signal?.aborted) return { aborted: true };
-      // A router with no active exit (cold start, or pool-wide quota dry with no clean standby)
-      // would otherwise queue this TCP connection on the front port until proxyRequest times out.
-      // Hold it through the same quota-window logic instead, and rotate when a clean exit appears.
+
+      let st = null;
       try {
-        const rst = await route.status(signal);
-        if (rst && rst.ready === false) {
-          if (!DRY_WAIT) {
-            return { error: { status: 429, message: "no clean exit ready yet" } };
-          }
-          log("router has no active exit yet; holding request");
-          const held = await holdUntilReady({ retryAfter: Number(rst.quota?.retryAfter || 5) });
-          if (held.aborted) return { aborted: true };
-          if (!held.ok) return { error: { status: 429, message: "no clean exit ready yet" } };
-          try {
-            const again = await route.status(signal);
-            if (again && again.ready === false) {
-              await route.rotate(null, { timeoutMs: ROTATE_SHORT_MS, signal });
-            }
-          } catch (e) {
-            if (isAbort(e) || signal?.aborted) return { aborted: true };
-          }
-          continue;
-        }
+        st = await route.status(signal);
       } catch (e) {
         if (isAbort(e) || signal?.aborted) return { aborted: true };
       }
+      if (signal?.aborted) return { aborted: true };
+      if (st && st.ready === false) {
+        // No active exit yet (cold start or mid-rotation): ask the router to activate or
+        // provision one instead of holding the connection on the front port.
+        if (readyRotations >= 3) {
+          return { error: { status: 503, message: "no active exit ready" } };
+        }
+        readyRotations++;
+        let rotated = false;
+        try {
+          rotated = await rotateToFresh(generation, "no active exit ready");
+        } catch (e) {
+          if (isAbort(e) || signal?.aborted) return { aborted: true };
+        }
+        if (!rotated) {
+          return { error: { status: 503, message: "no active exit ready: route rotation unavailable" } };
+        }
+        // Give the router a beat to publish the newly activated exit on /status.
+        const ok = await sleepAbortable(200, signal);
+        if (!ok) return { aborted: true };
+        continue;
+      }
+
+      const headers = fingerprintHeaders({ sessionId, upstreamKey: opts.upstreamKey });
       let res;
       try {
-        res = await proxyRequest({
+        res = await bunFetchRequest({
           targetUrl: `${upstreamBase}/chat/completions`,
           method: "POST",
           headers,
           body,
-          proxyHost: route.proxyHost,
-          proxyPort: route.proxyPort,
-          timeoutMs: Number(process.env.ZENDU_API_UPSTREAM_TIMEOUT_MS || 120_000),
+          proxyUrl: `http://${route.proxyHost}:${route.proxyPort}`,
+          timeoutMs: UPSTREAM_TIMEOUT_MS,
           signal,
         });
       } catch (e) {
@@ -1316,90 +1351,33 @@ Environment:
         signal?.removeEventListener("abort", onReadAbort);
       }
       if (signal?.aborted) return { aborted: true };
+      const message = (() => {
+        try {
+          const p = JSON.parse(text);
+          return p?.error?.message || p?.message || "";
+        } catch {
+          return text.slice(0, 300);
+        }
+      })();
       if (isQuota(res.status, text)) {
         const retryAfter = parseRetryAfter(res.headers["retry-after"]);
-        const message = (() => {
-          try {
-            const p = JSON.parse(text);
-            return p?.error?.message || p?.message || "";
-          } catch {
-            return text.slice(0, 300);
-          }
-        })();
-        await route.reportQuota({ alive: false, status: res.status, retryAfter, model: payload.model, message });
-        let st = null;
+        await route.reportQuota({
+          alive: false,
+          status: res.status,
+          retryAfter,
+          model: payload.model,
+          message,
+        });
+        log(
+          `upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating to a fresh exit`,
+        );
+        let rotated = false;
         try {
-          st = await route.status(signal);
+          rotated = await rotateToFresh(generation, `upstream quota ${res.status}`);
         } catch (e) {
           if (isAbort(e) || signal?.aborted) return { aborted: true };
         }
-        if (signal?.aborted) return { aborted: true };
-        const standby = standbyState(st);
-        const hasStandby = standby.available;
-        const longWindow = retryAfter >= 60;
-
-        if (!DRY_WAIT) {
-          if (rotations < MAX_ROTATIONS) {
-            rotations++;
-            log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
-            try {
-              await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
-            } catch (e) {
-              if (isAbort(e) || signal?.aborted) return { aborted: true };
-              return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
-            }
-            continue;
-          }
-          return { error: { status: res.status, message: message || `upstream quota limit (HTTP ${res.status})` } };
-        }
-
-        // A confirmed clean standby should be used immediately, even when the retry window is
-        // huge. Long-window failures are capped per request so a stale/legacy queue cannot be
-        // burned in a tight rotation loop.
-        const canRotate = rotations < MAX_ROTATIONS && (!longWindow || longDryRotations < MAX_DRY_ROTATIONS);
-        if (hasStandby && canRotate) {
-          rotations++;
-          if (longWindow) longDryRotations++;
-          log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating to clean standby and retrying (${rotations}/${MAX_ROTATIONS})`);
-          try {
-            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
-          } catch (e) {
-            if (isAbort(e) || signal?.aborted) return { aborted: true };
-            log(`no clean exit ready (${e.message})`);
-            const held = await holdUntilReady({
-              retryAfter,
-              standbyBaseline: standby.sig,
-              ignoreStandby: longDryRotations >= MAX_DRY_ROTATIONS,
-            });
-            if (held.aborted) return { aborted: true };
-            if (!held.ok) return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
-          }
-          continue;
-        }
-
-        if (!hasStandby || longWindow) {
-          // No standby, or the per-request long-window rotation budget is spent: hold until
-          // quota is confirmed alive, a standby changes/arrives, or the window elapses.
-          const held = await holdUntilReady({
-            retryAfter,
-            standbyBaseline: longWindow && hasStandby ? standby.sig : "",
-            ignoreStandby: longWindow && hasStandby && longDryRotations >= MAX_DRY_ROTATIONS,
-          });
-          if (held.aborted) return { aborted: true };
-          if (held.ok) continue;
-        }
-
-        if (rotations < MAX_ROTATIONS) {
-          rotations++;
-          log(`upstream quota (${res.status}${retryAfter ? `, retry-after ${retryAfter}s` : ""}); rotating route and retrying (${rotations}/${MAX_ROTATIONS})`);
-          try {
-            await route.rotate(generation, { timeoutMs: ROTATE_SHORT_MS, signal });
-          } catch (e) {
-            if (isAbort(e) || signal?.aborted) return { aborted: true };
-            return { error: { status: res.status, message: message || `upstream quota hit and no clean exit ready` } };
-          }
-          continue;
-        }
+        if (rotated) continue;
         return { error: { status: res.status, message: message || `upstream quota limit (HTTP ${res.status})` } };
       }
       if ([500, 502, 503, 504].includes(res.status) && soft < 4) {
@@ -1412,9 +1390,9 @@ Environment:
       try {
         parsed = JSON.parse(text);
       } catch {}
-      const message =
+      const detail =
         parsed?.error?.message || parsed?.message || text.slice(0, 2000) || `upstream returned ${res.status}`;
-      return { error: { status: res.status, message, body: parsed } };
+      return { error: { status: res.status, message: detail, body: parsed } };
     }
   }
 
@@ -1469,9 +1447,9 @@ Environment:
       if (ac.signal.aborted || res.writableEnded) return;
       let json;
       try {
-        json = JSON.parse(text);
-      } catch {
-        return openaiError(res, 502, "upstream returned a non-JSON response");
+        json = parseUpstreamCompletion(text, payload.model);
+      } catch (e) {
+        return openaiError(res, 502, `upstream error: ${e.message}`);
       }
       if (!json || typeof json !== "object" || Array.isArray(json)) {
         return openaiError(res, 502, "upstream returned an unexpected response shape");
@@ -1563,9 +1541,9 @@ Environment:
       if (ac.signal.aborted || res.writableEnded) return;
       let json;
       try {
-        json = JSON.parse(text);
-      } catch {
-        return anthropicError(res, 502, "upstream returned a non-JSON response", "api_error");
+        json = parseUpstreamCompletion(text, payload.model);
+      } catch (e) {
+        return anthropicError(res, 502, `upstream error: ${e.message}`, "api_error");
       }
       if (!json || typeof json !== "object" || Array.isArray(json)) {
         return anthropicError(res, 502, "upstream returned an unexpected response shape", "api_error");
@@ -1940,6 +1918,9 @@ Environment:
     try {
       server.close();
     } catch {}
+    try {
+      shutdownTransports();
+    } catch {}
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -1957,4 +1938,7 @@ export const testing = {
   sseEvents,
   chunkedDecoder,
   proxyRequest,
+  parseSSEPayloads,
+  aggregateSSEToOpenAI,
+  parseUpstreamCompletion,
 };

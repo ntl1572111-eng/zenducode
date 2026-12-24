@@ -31,6 +31,7 @@ const upstream = {
   requests: 0,
   models: [],
   auth: [],
+  headers: [],
   bodies: [],
   failNext: 0,
   retryAfter: 0,
@@ -39,7 +40,14 @@ const upstream = {
   abortedStreams: 0,
 };
 const upstreamServer = http.createServer((req, res) => {
-  if (req.method !== "POST" || !req.url.startsWith("/v1/chat/completions")) {
+  const reqPath = (() => {
+    try {
+      return new URL(req.url || "/", "http://127.0.0.1").pathname;
+    } catch {
+      return String(req.url || "");
+    }
+  })();
+  if (req.method !== "POST" || !reqPath.startsWith("/v1/chat/completions")) {
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: "not found" } }));
     return;
@@ -49,6 +57,7 @@ const upstreamServer = http.createServer((req, res) => {
   req.on("end", () => {
     upstream.requests++;
     upstream.auth.push(String(req.headers.authorization || ""));
+    upstream.headers.push({ ...req.headers });
     let body = {};
     try {
       body = JSON.parse(raw);
@@ -262,6 +271,7 @@ const controlServer = http.createServer((req, res) => {
     router.rotateStarted++;
     const finishRotate = () => {
       router.rotations++;
+      router.ready = true;
       router.ip = `203.0.113.${10 + (router.rotations % 200)}`;
       send(200, { ok: true, ip: router.ip, rotations: router.rotations, queue: router.queueLength });
     };
@@ -323,16 +333,25 @@ function makeFrontServer(key) {
       const idx = head.indexOf("\r\n\r\n");
       if (idx === -1) return;
       client.removeListener("data", onData);
-      const line = head.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
-      const m = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);
-      if (!m) {
+      const headerBlock = head.subarray(0, idx).toString("latin1");
+      const lines = headerBlock.split("\r\n");
+      const line = lines[0] || "";
+      const connect = /^CONNECT\s+([^:]+):(\d+)/i.exec(line);
+      const absolute = /^([A-Z]+)\s+http:\/\/[^/\s]+(\/[^\s]*)?\s+HTTP\/(1\.[01])$/i.exec(line);
+      if (!connect && !absolute) {
         client.end("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
         return;
       }
       const rest = head.subarray(idx + 4);
       const backend = net.connect({ host: "127.0.0.1", port: upstreamPort }, () => {
-        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        if (rest.length) backend.write(rest);
+        if (connect) {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (rest.length) backend.write(rest);
+        } else {
+          lines[0] = `${absolute[1]} ${absolute[2] || "/"} HTTP/${absolute[3]}`;
+          const rewritten = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
+          backend.write(rest.length ? Buffer.concat([rewritten, rest]) : rewritten);
+        }
         client.pipe(backend);
         backend.pipe(client);
         client.resume();
@@ -441,20 +460,34 @@ async function main() {
     `http://127.0.0.1:${upstreamPort}/v1`,
   ];
   const isScript = /\.(mjs|js)$/i.test(exe);
+  const childEnv = {
+    ...process.env,
+    ZENDUCODE_ENV: envFile,
+    ZENDU_STATE_DIR: path.join(tmp, "state"),
+    ZENDU_ROUTE_BACKEND: "rootless",
+    ZENDU_WARP_PORT: String(router.frontPort),
+    ZENDU_CONTROL_PORT: String(router.controlPort),
+    ZENDU_API_LOG: "1",
+    ...(isScript ? { ZENDU_EMBEDDED: "0" } : {}),
+  };
+  // Force sidecar fetches through the mock route proxy even on loopback.
+  for (const key of [
+    "NO_PROXY",
+    "no_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+  ]) {
+    delete childEnv[key];
+  }
   const child = spawn(
     isScript ? process.execPath : exe,
     isScript ? [exe, ...apiArgs] : apiArgs,
     {
-      env: {
-        ...process.env,
-        ZENDUCODE_ENV: envFile,
-        ZENDU_STATE_DIR: path.join(tmp, "state"),
-        ZENDU_ROUTE_BACKEND: "rootless",
-        ZENDU_WARP_PORT: String(router.frontPort),
-        ZENDU_CONTROL_PORT: String(router.controlPort),
-        ZENDU_API_LOG: "1",
-        ...(isScript ? { ZENDU_EMBEDDED: "0" } : {}),
-      },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     },
@@ -487,11 +520,43 @@ async function main() {
       authHeaders,
     );
     assert.equal(chat.res.status, 200, `openai chat failed: ${chat.text}\n${logs}`);
-    assert.equal(chat.json.choices[0].message.content, "hello from mock");
+    assert.equal(chat.json.object, "chat.completion");
+    assert.equal(chat.json.choices[0].message.content, "hello");
     assert.equal(chat.json.model, "deepseek/deepseek-v4.1-flash-1214");
+    assert.equal(chat.json.usage.total_tokens, 7, "aggregated usage missing");
     assert.ok(router.rotations > rotationsBefore, "quota 429 must rotate route");
     assert.equal(upstream.models.at(-1), "deepseek-v4.1-flash-free", "wire model must be pinned");
     assert.ok(router.quotaReports >= 2, "API must report dry and alive quota state to router");
+
+    // Upstream must see the exact official client fingerprint and one streaming contract.
+    assert.ok(upstream.headers.length >= 2, "quota retry must issue a second upstream request");
+    const quotaAttempts = upstream.headers.slice(-2);
+    const fpHeaders = quotaAttempts.at(-1);
+    assert.equal(fpHeaders["x-opencode-client"], "cli");
+    assert.equal(fpHeaders["x-opencode-project"], "18e62f0f6d18dec370f659f7c62e5b994dabda71");
+    assert.match(String(fpHeaders["user-agent"]), /^opencode\/latest\/[^/]+\/cli$/);
+    assert.equal(fpHeaders["authorization"], "Bearer public");
+    const sid = fpHeaders["x-opencode-session"];
+    assert.match(String(sid), /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    for (const header of ["x-opencode-session-id", "x-session-affinity", "x-session-id"]) {
+      assert.equal(fpHeaders[header], sid, `${header} must match the canonical session id`);
+    }
+    const firstAttemptSid = quotaAttempts[0]["x-opencode-session"];
+    assert.notEqual(firstAttemptSid, sid, "quota rotation must rotate the session id");
+    const fpBody = upstream.bodies.at(-1);
+    assert.equal(fpBody.stream, true, "upstream must always be streamed");
+    assert.equal(fpBody.stream_options?.include_usage, true);
+    assert.equal(fpBody.messages[0].role, "system");
+    assert.ok(fpBody.messages[0].content.length > 50_000, "official agent system prompt missing");
+    assert.deepEqual(
+      fpBody.tools.map((t) => t.function.name).sort(),
+      ["bash", "glob", "grep", "read"],
+      "fingerprint tool quartet missing",
+    );
+    for (const tool of fpBody.tools) {
+      assert.equal(tool.function.description, "This tool is currently unavailable and must not be used.");
+    }
+    assert.equal(fpBody.tool_choice, "none", "no-tool request must set tool_choice none");
 
     // OpenAI stream
     const stream = await fetch(`http://127.0.0.1:${apiPort}/v1/chat/completions`, {
@@ -519,7 +584,7 @@ async function main() {
     );
     assert.equal(msg.res.status, 200, `anthropic messages failed: ${msg.text}\n${logs}`);
     assert.equal(msg.json.type, "message");
-    assert.equal(msg.json.content[0].text, "hello from mock");
+    assert.equal(msg.json.content[0].text, "hello");
     assert.equal(msg.json.stop_reason, "end_turn");
 
     // Anthropic stream
@@ -579,22 +644,24 @@ async function main() {
     assert.equal(count.res.status, 200);
     assert.ok(count.json.input_tokens >= 1);
 
-    // Long-ish dry wait with no standby: request is held, not failed, then succeeds.
+    // Long retry window with an empty queue must still rotate and succeed immediately.
     upstream.failNext = 1;
-    upstream.retryAfter = 2;
+    upstream.retryAfter = 3600;
     router.queueLength = 0;
     router.quota = { alive: null, retryAfter: 0, until: 0, checkedAt: 0, model: null, source: null, status: 0, message: "" };
+    const rotBeforeDry = router.rotations;
     const started = Date.now();
-    const held = await postJson(
+    const rotated = await postJson(
       apiPort,
       "/v1/chat/completions",
-      { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "hold me" }] },
+      { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "rotate now" }] },
       authHeaders,
     );
-    const heldMs = Date.now() - started;
-    assert.equal(held.res.status, 200, `dry-wait request failed: ${held.text}\n${logs}`);
-    assert.equal(held.json.choices[0].message.content, "hello from mock");
-    assert.ok(heldMs >= 2_000, `dry-wait request returned too early (${heldMs}ms)`);
+    const rotatedMs = Date.now() - started;
+    assert.equal(rotated.res.status, 200, `dry-rotate request failed: ${rotated.text}\n${logs}`);
+    assert.equal(rotated.json.choices[0].message.content, "hello");
+    assert.ok(rotatedMs < 3_000, `long retry-after held the request for ${rotatedMs}ms`);
+    assert.ok(router.rotations > rotBeforeDry, "quota 429 must rotate even with an empty queue");
 
     // Non-quota upstream error passes through once, no infinite loop or rotation storm.
     upstream.mode = "error400";
@@ -629,119 +696,78 @@ async function main() {
       "standby long-window request",
     );
     assert.equal(fast.res.status, 200, `standby 429 failed: ${fast.text}\n${logs}`);
-    assert.equal(fast.json.choices[0].message.content, "hello from mock");
+    assert.equal(fast.json.choices[0].message.content, "hello");
     assert.ok(Date.now() - fastStart < 3_000, "long retry window with standby waited instead of rotating");
     assert.ok(router.rotations > rotBeforeStandby, "standby rotation expected");
     assert.equal(upstream.models.at(-1), "deepseek-v4.1-flash-free", "gpt alias failed to map to pinned model");
 
-    // Long retry window, empty queue: request holds; flipping router to alive wakes it promptly.
+    // Repeated quota hits rotate to a fresh route and fresh session for every attempt.
     resetRouterQuota();
-    upstream.failNext = 1;
+    upstream.failNext = 2;
     upstream.retryAfter = 3600;
-    router.queueLength = 0;
-    const rotBeforeAlive = router.rotations;
-    let aliveDone = false;
-    const alivePending = postJson(
-      apiPort,
-      "/v1/chat/completions",
-      { model: "big-pickle", messages: [{ role: "user", content: "hold until alive" }] },
-      authHeaders,
-    ).then((r) => {
-      aliveDone = true;
-      return r;
-    });
-    await sleep(700);
-    assert.equal(aliveDone, false, "empty-queue long-window request must hold");
-    router.quota = { alive: true, retryAfter: 0, until: 0, checkedAt: Date.now(), model: null, source: "test", status: 0, message: "" };
-    const wokeAliveStart = Date.now();
-    const wokeAlive = await withTimeout(alivePending, 3_000, "alive wake");
-    assert.equal(wokeAlive.res.status, 200, `alive wake failed: ${wokeAlive.text}\n${logs}`);
-    assert.ok(Date.now() - wokeAliveStart < 2_000, "held request did not wake promptly on alive");
-    assert.equal(router.rotations, rotBeforeAlive, "alive wake should retry without burning a rotation");
+    router.queueLength = 1;
+    const rotBeforeMulti = router.rotations;
+    const headersBeforeMulti = upstream.headers.length;
+    const multi = await withTimeout(
+      postJson(
+        apiPort,
+        "/v1/chat/completions",
+        { model: "big-pickle", messages: [{ role: "user", content: "two quota hits" }] },
+        authHeaders,
+      ),
+      8_000,
+      "multi-quota rotation",
+    );
+    assert.equal(multi.res.status, 200, `multi-quota request failed: ${multi.text}\n${logs}`);
+    assert.ok(router.rotations >= rotBeforeMulti + 2, "each quota hit must rotate the route");
+    const multiHeaders = upstream.headers.slice(headersBeforeMulti);
+    assert.equal(multiHeaders.length, 3, "two quota hits must produce three upstream attempts");
+    const multiSids = multiHeaders.map((h) => h["x-opencode-session"]);
+    assert.equal(new Set(multiSids).size, 3, "every quota retry must use a fresh session id");
     assert.equal(upstream.models.at(-1), "big-pickle", "big-pickle should pass through as a free model");
 
-    // Long retry window, empty queue: clean standby appearing wakes the hold and rotates.
-    resetRouterQuota();
-    upstream.failNext = 1;
-    upstream.retryAfter = 3600;
-    router.queueLength = 0;
-    const rotBeforeWake = router.rotations;
-    let standbyDone = false;
-    const standbyPending = postJson(
-      apiPort,
-      "/v1/chat/completions",
-      { model: "claude-sonnet-4-5", messages: [{ role: "user", content: "hold until standby" }] },
-      authHeaders,
-    ).then((r) => {
-      standbyDone = true;
-      return r;
-    });
-    await sleep(700);
-    assert.equal(standbyDone, false, "empty-queue request must stay held before standby");
-    router.queueLength = 1;
-    const wokeStandbyStart = Date.now();
-    const wokeStandby = await withTimeout(standbyPending, 3_000, "standby wake");
-    assert.equal(wokeStandby.res.status, 200, `standby wake failed: ${wokeStandby.text}\n${logs}`);
-    assert.ok(Date.now() - wokeStandbyStart < 2_000, "held request did not wake promptly on standby");
-    assert.ok(router.rotations > rotBeforeWake, "standby wake must rotate to the clean exit");
-
-    // Router with no active exit (cold/dry pool): hold instead of letting the front-port queue
-    // time out; a clean standby appearing wakes the request and rotates.
+    // Router with no active exit (cold/dry pool): request triggers activation and succeeds.
     resetRouterQuota();
     router.ready = false;
     router.queueLength = 0;
     const rotBeforeNoActive = router.rotations;
-    let noActiveDone = false;
-    const noActivePending = postJson(
-      apiPort,
-      "/v1/chat/completions",
-      { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "hold for active" }] },
-      authHeaders,
-    ).then((r) => {
-      noActiveDone = true;
-      return r;
-    });
-    await sleep(700);
-    assert.equal(noActiveDone, false, "request on a router without an active exit must hold");
-    router.ready = true;
-    router.queueLength = 1;
-    const wokeNoActive = await withTimeout(noActivePending, 3_000, "no-active wake");
-    assert.equal(wokeNoActive.res.status, 200, `no-active wake failed: ${wokeNoActive.text}\n${logs}`);
-    assert.ok(router.rotations > rotBeforeNoActive, "no-active wake must rotate to the clean exit");
+    const noActiveStart = Date.now();
+    const noActive = await withTimeout(
+      postJson(
+        apiPort,
+        "/v1/chat/completions",
+        { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "activate for request" }] },
+        authHeaders,
+      ),
+      5_000,
+      "no-active activation",
+    );
+    assert.equal(noActive.res.status, 200, `no-active request failed: ${noActive.text}\n${logs}`);
+    assert.ok(router.rotations > rotBeforeNoActive, "no-active request must rotate to a fresh exit");
+    assert.equal(router.ready, true, "rotation should restore active route readiness");
+    assert.ok(Date.now() - noActiveStart < 3_000, "no-active request waited instead of activating");
 
-    // Legacy /status (no quota/queue/standby): unknown is not alive; no tight rotation storm,
-    // and a client disconnect during hold returns promptly.
+    // Legacy /status (no quota/queue/standby): quota still rotates immediately, never holds.
     resetRouterQuota();
     router.legacy = true;
     router.queueLength = 1;
     upstream.failNext = 1;
     upstream.retryAfter = 3600;
     const rotBeforeLegacy = router.rotations;
-    const legacyAc = new AbortController();
-    let legacyDone = false;
-    const legacyPromise = fetch(`http://127.0.0.1:${apiPort}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...authHeaders },
-      body: JSON.stringify({ model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "legacy" }] }),
-      signal: legacyAc.signal,
-    })
-      .then(async (r) => {
-        legacyDone = true;
-        await r.text();
-      })
-      .catch((e) => {
-        legacyDone = true;
-        assert.equal(e.name, "AbortError", "expected abort error");
-      });
-    await sleep(1_200);
-    assert.equal(legacyDone, false, "legacy hold must stay pending");
-    assert.equal(router.rotations, rotBeforeLegacy, "legacy status caused rotation storm");
-    const abortStart = Date.now();
-    legacyAc.abort();
-    await withTimeout(legacyPromise, 2_000, "legacy hold abort");
-    assert.ok(Date.now() - abortStart < 1_500, "client abort during hold was not prompt");
-    await sleep(600);
-    assert.equal(router.rotations, rotBeforeLegacy, "aborted hold must not keep rotating");
+    const legacyStart = Date.now();
+    const legacy = await withTimeout(
+      postJson(
+        apiPort,
+        "/v1/chat/completions",
+        { model: "deepseek-v4.1-flash-free", messages: [{ role: "user", content: "legacy rotate" }] },
+        authHeaders,
+      ),
+      5_000,
+      "legacy legacy-status request",
+    );
+    assert.equal(legacy.res.status, 200, `legacy-status request failed: ${legacy.text}\n${logs}`);
+    assert.ok(router.rotations > rotBeforeLegacy, "legacy status must still rotate on quota");
+    assert.ok(Date.now() - legacyStart < 3_000, "legacy status must not hold on retry-after");
 
     // Client abort during route rotation aborts the control request promptly.
     resetRouterQuota();
@@ -831,7 +857,8 @@ async function main() {
     const sent = upstream.bodies.at(-1);
     assert.equal(sent.model, "deepseek-v4.1-flash-free");
     assert.equal(sent.messages[0].role, "system");
-    assert.equal(sent.messages[0].content, "sys rules");
+    assert.ok(sent.messages[0].content.length > 50_000, "official agent system prompt missing");
+    assert.ok(sent.messages[0].content.endsWith("\n\nsys rules"), "caller system prompt not appended to official prompt");
     const assistantMsg = sent.messages.find((m) => m.role === "assistant");
     assert.ok(assistantMsg?.tool_calls?.[0]?.function?.name === "ping", "Anthropic tool_use not translated");
     const toolResultMsg = sent.messages.find((m) => m.role === "tool");
